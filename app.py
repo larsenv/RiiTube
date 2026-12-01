@@ -1,4 +1,4 @@
-import os, re, signal, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings
+import os, re, signal, struct, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings
 from flask import Flask, request, Response, stream_with_context
 from dotenv import load_dotenv
 import requests, sentry_sdk, yt_dlp
@@ -26,8 +26,25 @@ SEARCH_PAGE_SIZE = 20
 VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 PORT = int(os.getenv("PORT", 5001))
 YOUTUBE_MAX_CONCURRENT = max(1, int(os.getenv("YOUTUBE_MAX_CONCURRENT", 4)))
-YOUTUBE_MAX_RETRIES = max(1, int(os.getenv("YOUTUBE_MAX_RETRIES", 3)))
-MAX_STREAM_SECONDS = int(os.getenv("MAX_STREAM_SECONDS", 900))
+# Above the guaranteed YOUTUBE_MAX_CONCURRENT, extra start-ups are admitted up to the ceiling
+# only while this container's cgroup shows spare CPU and memory.
+YOUTUBE_MAX_CONCURRENT_CEILING = max(YOUTUBE_MAX_CONCURRENT, int(os.getenv("YOUTUBE_MAX_CONCURRENT_CEILING", 24)))
+CPU_PRESSURE_LIMIT = float(os.getenv("CPU_PRESSURE_LIMIT", 25))  # cgroup cpu.pressure "some avg10", percent
+MEM_HEADROOM_MB = int(os.getenv("MEM_HEADROOM_MB", 512))
+CGROUP_DIR = os.getenv("CGROUP_DIR", "/sys/fs/cgroup")
+# A long video's MP4 index (moov) can be tens of MB. The Wii must download and parse all of
+# it before the first frame, so it sits buffering. Above this size the stream is remuxed
+# (no re-encode) to fragmented MP4, whose index is tiny.
+MOOV_REMUX_BYTES = int(os.getenv("MOOV_REMUX_BYTES", 2 * 1024 * 1024))
+FRAG_MP4_FLAGS = ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"]
+YOUTUBE_MAX_RETRIES = max(1,int(os.getenv("YOUTUBE_MAX_RETRIES", 3)))
+# 0 = no cap. Streams are paced by the Wii and dead clients are dropped by waitress's
+# channel_timeout, so a hard cap only cuts off people watching long videos.
+MAX_STREAM_SECONDS = int(os.getenv("MAX_STREAM_SECONDS", 0))
+# Every viewer occupies one waitress thread for the whole video.
+WAITRESS_THREADS = int(os.getenv("WAITRESS_THREADS", 256))
+# Seconds a connection may send nothing before it's dropped (covers a paused Wii).
+CHANNEL_TIMEOUT = int(os.getenv("CHANNEL_TIMEOUT", 600))
 FIRST_BYTE_SECONDS = int(os.getenv("FIRST_BYTE_SECONDS", 60))
 SLOT_WAIT_SECONDS = int(os.getenv("SLOT_WAIT_SECONDS", 25))
 FAIL_CACHE_SECONDS = int(os.getenv("FAIL_CACHE_SECONDS", 45))
@@ -44,7 +61,63 @@ if os.getenv("SENTRY_DSN"):
 _cached_proxy_host = None
 _cached_proxy_time = 0
 _proxy_lock = threading.Lock()
-_youtube_download_slots = threading.BoundedSemaphore(YOUTUBE_MAX_CONCURRENT)
+_headroom_cache = [0.0, False]
+def _has_headroom():
+    """True when this container's cgroup has spare CPU and memory. Cached for 2s.
+    Any read failure means no headroom, so the limit falls back to the guaranteed floor."""
+    now = time.monotonic()
+    if now - _headroom_cache[0] < 2:
+        return _headroom_cache[1]
+    ok = False
+    try:
+        with open(f"{CGROUP_DIR}/cpu.pressure") as f:
+            cpu_some = float(f.readline().split("avg10=")[1].split()[0])
+        with open(f"{CGROUP_DIR}/memory.current") as f:
+            mem_current = int(f.read())
+        with open(f"{CGROUP_DIR}/memory.max") as f:
+            raw = f.read().strip()
+        mem_max = None if raw == "max" else int(raw)
+        inactive_file = 0
+        with open(f"{CGROUP_DIR}/memory.stat") as f:
+            for line in f:
+                if line.startswith("inactive_file "):
+                    inactive_file = int(line.split()[1])
+                    break
+        mem_ok = mem_max is None or (mem_max - mem_current + inactive_file) >= MEM_HEADROOM_MB * 1024 * 1024
+        ok = cpu_some < CPU_PRESSURE_LIMIT and mem_ok
+    except Exception as e:
+        logger.warning(f"Could not read cgroup load ({e}); using the base slot limit")
+    _headroom_cache[0], _headroom_cache[1] = now, ok
+    return ok
+
+class AdaptiveSlots:
+    """YOUTUBE_MAX_CONCURRENT start-ups are always allowed; more, up to the ceiling,
+    only while the container has headroom."""
+    def __init__(self, floor, ceiling):
+        self.floor, self.ceiling, self.active = floor, ceiling, 0
+        self.cond = threading.Condition()
+
+    def acquire(self, timeout):
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while True:
+                if self.active < self.floor or (self.active < self.ceiling and _has_headroom()):
+                    self.active += 1
+                    if self.active > self.floor:
+                        logger.info(f"Above base slot limit: {self.active}/{self.ceiling} YouTube start-ups")
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                # Re-check periodically: headroom can appear without any release.
+                self.cond.wait(min(remaining, 1.0))
+
+    def release(self):
+        with self.cond:
+            self.active = max(0, self.active - 1)
+            self.cond.notify()
+
+_youtube_download_slots = AdaptiveSlots(YOUTUBE_MAX_CONCURRENT, YOUTUBE_MAX_CONCURRENT_CEILING)
 # url -> expiry. A video that just failed every attempt is refused instantly instead of
 # letting the Wii's automatic retries re-burn a download slot for ~30s each time.
 _failed_urls = {}
@@ -106,6 +179,39 @@ def get_proxy(force_refresh=False):
     
     # Windscribe HTTPS proxy on 443 REQUIRES https:// scheme for proper TLS handshake/SNI
     return f"https://{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@{server}:443"
+
+def _moov_size(head):
+    """Size of the moov box if it precedes mdat in these leading bytes, else 0."""
+    i = 0
+    while i + 8 <= len(head):
+        size, kind = struct.unpack(">I4s", head[i:i + 8])
+        if size == 1:
+            if i + 16 > len(head):
+                return 0
+            size = struct.unpack(">Q", head[i + 8:i + 16])[0]
+        if kind == b"moov":
+            return size
+        if kind == b"mdat" or size < 8:
+            return 0
+        i += size
+    return 0
+
+def _pump(head, src, dst):
+    """Feed already-read bytes, then the rest of src, into dst (ffmpeg's stdin)."""
+    try:
+        dst.write(head)
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+    except (BrokenPipeError, ValueError, OSError):
+        pass
+    finally:
+        try:
+            dst.close()
+        except Exception:
+            pass
 
 def stream_video(url):
     is_dailymotion = "dailymotion.com" in url or "dai.ly" in url
@@ -180,8 +286,8 @@ def stream_video(url):
             cmd.extend(["--no-check-certificate", "--socket-timeout", "30"])
             if is_youtube:
                 # Live broadcasts have no fixed-length format and would otherwise be
-                # piped indefinitely, permanently occupying a download slot.
-                cmd.extend(["--match-filter", "!is_live & !was_live"])
+                # piped indefinitely. Finished streams/premieres (was_live) are normal VODs.
+                cmd.extend(["--match-filter", "!is_live"])
             logger.info(
                 f"Streaming {url} (Attempt {attempt+1}/{max_retries}, "
                 f"Proxy: {'Yes' if proxy else 'No'}, Cookies: {'Yes' if cookie_file else 'No'})"
@@ -203,11 +309,14 @@ def stream_video(url):
             else:
                 source_stdout = proc.stdout
 
+            filtered_out = threading.Event()
             def log_stderr(p, name):
                 if p and p.stderr:
                     for line in iter(p.stderr.readline, b''):
                         text = line.decode(errors="replace").strip()
                         if text:
+                            if "does not pass filter" in text:
+                                filtered_out.set()
                             logger.info(f"[{name}] {text}")
 
             stderr_thread = threading.Thread(
@@ -232,11 +341,31 @@ def stream_video(url):
             watchdog.start()
             try:
                 first_chunk = source_stdout.read(65536)
+                moov = _moov_size(first_chunk) if first_chunk and is_youtube else 0
+                if moov > MOOV_REMUX_BYTES:
+                    logger.info(f"Remuxing {url} to fragmented MP4 (moov is {moov / 1048576:.1f} MiB)")
+                    ffmpeg_proc = subprocess.Popen(
+                        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-c", "copy"] + FRAG_MP4_FLAGS,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        preexec_fn=os.setpgrp
+                    )
+                    threading.Thread(target=_pump, args=(first_chunk, proc.stdout, ffmpeg_proc.stdin), daemon=True).start()
+                    threading.Thread(target=log_stderr, args=(ffmpeg_proc, "ffmpeg"), daemon=True).start()
+                    source_stdout = ffmpeg_proc.stdout
+                    # Still under the first-byte watchdog: ffmpeg must take in the whole moov first.
+                    first_chunk = source_stdout.read(65536)
                 watchdog.cancel()
                 if first_chunk:
-                    watchdog = threading.Timer(MAX_STREAM_SECONDS, _kill_children, args=("max stream duration exceeded",))
-                    watchdog.daemon = True
-                    watchdog.start()
+                    # The slot only guards the expensive extraction/start-up phase. Once
+                    # bytes flow, the stream is paced by the Wii's playback, so holding the
+                    # slot for the whole viewing starves everyone else.
+                    if slot_acquired:
+                        _youtube_download_slots.release()
+                        slot_acquired = False
+                    if MAX_STREAM_SECONDS > 0:
+                        watchdog = threading.Timer(MAX_STREAM_SECONDS, _kill_children, args=("max stream duration exceeded",))
+                        watchdog.daemon = True
+                        watchdog.start()
                     yield first_chunk
                     while True:
                         chunk = source_stdout.read(65536)
@@ -251,6 +380,9 @@ def stream_video(url):
 
             stderr_thread.join(timeout=1)
             logger.warning(f"Attempt {attempt+1} produced no data for {url}")
+            if filtered_out.is_set():
+                logger.warning(f"{url} is live; not retrying")
+                break
             if attempt + 1 < max_retries:
                 time.sleep(0.3 + random.random() * 0.5)
 
@@ -295,6 +427,7 @@ ONLINEMEDIA_XML = """<?xml version="1.0" ?>
 <file app="WiiMC" version="1.1.1">
   <folder name="YouTube">
     <link name="YouTube - Search" type="search" addr="http://riitube.rc24.xyz/wiimc/?q="/>
+    <link name="YouTube - Search a channel" type="search" addr="http://riitube.rc24.xyz/wiimc/?channel="/>
     <link name="YouTube - Most Popular" addr="http://riitube.rc24.xyz/wiimc/"/>
     <link name="YouTube - Trending" addr="http://riitube.rc24.xyz/wiimc/?trending=1"/>
   </folder>
@@ -369,14 +502,94 @@ def video_wii():
     url = f"https://player.vimeo.com/video/{q}" if site == "vimeo" else (f"https://www.dailymotion.com/video/{q}" if site == "dailymotion" else f"https://www.youtube.com/watch?v={q}")
     return Response(stream_with_context(stream_video(url)), mimetype="application/octet-stream")
 
-def _plx_entry(kind, name, url, thumb=None):
+def _plx_entry(kind, name, url, thumb=None, duration=None):
     lines = ["", f"type={kind}", "name=" + " ".join(str(name).splitlines()), f"URL={url}"]
     if thumb:
         lines.append(f"thumb={thumb}")
+    if duration:
+        lines.append(f"duration={duration}")
     return lines
+
+# --- YouTube channels (contributed by a user, adapted to RiiTube's yt-dlp setup) ---
+CHANNELS_IN_SEARCH = 2
+_channel_cache = {}
+
+def _flat(url, items):
+    """yt-dlp flat extraction with the same proxy and PO-token setup as the search."""
+    opts = {'quiet': True, 'no_warnings': True, 'extract_flat': 'in_playlist', 'playlist_items': items,
+            'skip_download': True, 'nocheckcertificate': True, 'socket_timeout': 15, 'extractor_retries': 1,
+            'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'android']},
+                               'youtubepot-bgutilhttp': {'base_url': [POT_PROVIDER_URL]}}}
+    proxy = get_proxy()
+    if proxy: opts['proxy'] = proxy
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
+
+def _channel_search(query, items):
+    return _flat("https://www.youtube.com/results?search_query=%s&sp=EgIQAg%%253D%%253D" % urllib.parse.quote_plus(query), items)
+
+def find_channel(name):
+    """Channel page URL for what the user typed (@handle, UC id, URL or a name); None if not found."""
+    name = name.strip()
+    if not name: return None
+    if re.match(r"https?://(www\.)?youtube\.com/", name): return name.rstrip("/")
+    if name.startswith("@"): return "https://www.youtube.com/" + urllib.parse.quote(name)
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", name): return "https://www.youtube.com/channel/" + name
+    key = name.lower()
+    if key not in _channel_cache:
+        entries = list(_channel_search(name, "1").get("entries") or [])
+        _channel_cache[key] = entries[0].get("url") if entries else None  # shortcut: unbounded cache, fine for a hobby server
+    return _channel_cache[key]
+
+def search_channels(query, n):
+    """First n channels YouTube finds for the words: [(name, channel id)]."""
+    found = []
+    for e in _channel_search(query, "1-%d" % n).get("entries") or []:
+        cid, title = e.get("channel_id") or e.get("id"), e.get("title") or e.get("channel")
+        if title and isinstance(cid, str) and cid.startswith("UC"):
+            found.append((title, cid))
+    return found[:n]
+
+def channel_page(name, page):
+    """PLX of one page (20) of a channel's videos, newest first."""
+    q = urllib.parse.quote_plus(name)
+    def url(p): return f"{request.host_url}wiimc/?channel={q}&page={p}"
+    channel = find_channel(name)
+    videos, title = [], name
+    if channel:
+        first = (page - 1) * SEARCH_PAGE_SIZE + 1
+        # one extra entry tells whether a next page exists
+        info = _flat(channel + "/videos", "%d-%d" % (first, first + SEARCH_PAGE_SIZE))
+        title = info.get("channel") or info.get("uploader") or name
+        videos = [e for e in info.get("entries") or [] if isinstance(e.get("id"), str) and VIDEO_ID_RE.fullmatch(e["id"])]
+    playlist = ["version=1", f"title={title} - page {page}" if channel else f"title=Channel not found: {name}"]
+    if page > 1:
+        playlist += _plx_entry("playlist", f"Previous page ({page - 1})", url(page - 1))
+    for e in videos[:SEARCH_PAGE_SIZE]:
+        d = e.get("duration")
+        playlist += _plx_entry("video", e.get("title") or e["id"], f"{request.host_url}video/wii/?q={e['id']}",
+                               f"http://i.ytimg.com/vi/{e['id']}/mqdefault.jpg", int(d) if isinstance(d, (int, float)) else None)
+    if len(videos) > SEARCH_PAGE_SIZE:
+        playlist += _plx_entry("playlist", f"Next page ({page + 1})", url(page + 1))
+    playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/?channel=")
+    return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
 
 @app.route("/wiimc/")
 def wiimc_youtube():
+    if "channel" in request.args:
+        try:
+            page = max(1, int(request.args.get("page", "1")))
+        except ValueError:
+            page = 1
+        try:
+            return channel_page(request.args["channel"], page)
+        except Exception as e:
+            logger.warning(f"channel {request.args['channel']!r}: {e}")
+            return Response("version=1\ntitle=Error: %s\n\ntype=search\nname=New search\nURL=%swiimc/?channel=\n" % (
+                str(e).splitlines()[0][:80], request.host_url), mimetype="text/plain", content_type="text/plain;charset=UTF-8")
+    return _wiimc_search_or_list()
+
+def _wiimc_search_or_list():
     q = request.args.get("q")
     searching = q is not None
     trending = "trending" in request.args
@@ -386,6 +599,13 @@ def wiimc_youtube():
         page = 1
     results = []
     fetch_failed = False
+    channels, ch_thread = [], None
+    if q and page == 1:
+        def _get_channels():
+            try: channels.extend(search_channels(q, CHANNELS_IN_SEARCH))
+            except Exception as e: logger.warning(f"channels for {q!r}: {e}")
+        ch_thread = threading.Thread(target=_get_channels, daemon=True)
+        ch_thread.start()
 
     def search_url(number):
         return f"{request.host_url}wiimc/?" + urllib.parse.urlencode({"q": q, "page": number})
@@ -428,7 +648,7 @@ def wiimc_youtube():
                 
             if res and 'entries' in res:
                 for item in res['entries'][:25]:
-                    if item: results.append({'videoId': item.get('id'), 'title': item.get('title', 'Unknown Video')})
+                    if item: results.append({'videoId': item.get('id'), 'title': item.get('title', 'Unknown Video'), 'duration': int(item['duration']) if isinstance(item.get('duration'), (int, float)) else None})
             break
         except Exception as e:
             logger.warning(f"yt-dlp search error (attempt {attempt+1}/{max_retries}): {e}")
@@ -446,20 +666,24 @@ def wiimc_youtube():
         playlist = ["#EXTM3U"]
         for entry in results:
             video_id = entry["videoId"]
-            playlist.append(f'#EXTINF:-1="http://i.ytimg.com/vi/{video_id}/mqdefault.jpg",{entry.get("title")}')
+            playlist.append(f'#EXTINF:{entry.get("duration") or -1}="http://i.ytimg.com/vi/{video_id}/mqdefault.jpg",{entry.get("title")}')
             playlist.append(f'{request.host_url}video/wii/?q={video_id}')
         return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
 
     # Search results use WiiMC's PLX format so page links open as playlists.
     # YouTube gives no total page count: a nonempty page offers the next one.
     playlist = ["version=1", f"title=YouTube search - page {page}"]
+    if ch_thread:
+        ch_thread.join()
+        for name, cid in channels:
+            playlist += _plx_entry("playlist", f"Channel: {name}", f"{request.host_url}wiimc/?channel={cid}")
     if page > 1:
         playlist += _plx_entry("playlist", f"Previous page ({page - 1})", search_url(page - 1))
     for entry in results:
         video_id = entry["videoId"]
         playlist += _plx_entry("video", entry.get("title") or "Unknown Video",
                                f"{request.host_url}video/wii/?q={video_id}",
-                               f"http://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+                               f"http://i.ytimg.com/vi/{video_id}/mqdefault.jpg", entry.get("duration"))
     if fetch_failed:
         playlist += _plx_entry("playlist", "Search failed - select to retry", search_url(page))
     elif results:
@@ -517,4 +741,5 @@ if __name__ == "__main__":
     logger.info(f"Starting RiiTube on port {PORT}...")
     start_pot_provider()
     threading.Thread(target=cookie_loop, daemon=True).start()
-    serve(app, host="0.0.0.0", port=PORT, threads=32)
+    serve(app, host="0.0.0.0", port=PORT, threads=WAITRESS_THREADS,
+          channel_timeout=CHANNEL_TIMEOUT, connection_limit=WAITRESS_THREADS + 100)

@@ -15,7 +15,10 @@ RiiTube is a small Flask app that:
 | `/wiimc/` | Most popular videos (M3U) |
 | `/wiimc/?trending=1` | Trending videos (M3U) |
 | `/wiimc/?q=<query>&page=<n>` | YouTube search (PLX, paginated) |
+| `/wiimc/?channel=<name>&page=<n>` | A YouTube channel's latest videos, 20 per page (PLX). Name can be `@handle`, a channel name, a `UC...` id or a channel URL |
 | `/video/wii/?q=<id>&site=<youtube\|dailymotion\|vimeo>` | Streams the video |
+
+Page 1 of a search also lists up to two matching channels ("Channel: ...") on top; opening one shows its videos. Channel lookup was contributed by a user.
 
 Search results include **Next page**, **Previous page** and **New search** entries. They use WiiMC's PLX format so page links open as playlists while videos stay playable with thumbnails. YouTube gives no total page count, so a nonempty page offers the next one, and an empty page lets you go back or start a new search. A failed page can be retried in place. Video IDs are validated before they reach playback and thumbnail URLs.
 
