@@ -17,8 +17,11 @@ RiiTube is a small Flask app that:
 | `/wiimc/?q=<query>&page=<n>` | YouTube search (PLX, paginated) |
 | `/wiimc/?channel=<name>&page=<n>` | A YouTube channel's latest videos, 20 per page (PLX). Name can be `@handle`, a channel name, a `UC...` id or a channel URL |
 | `/video/wii/?q=<id>&site=<youtube\|dailymotion\|vimeo>` | Streams the video |
+| `/subs/wii/?q=<id>[&lang=xx]` | Subtitles of a YouTube video as SRT (404 if there are none) |
 
 YouTube videos are served as a normal MP4 (`Content-Length`, `Accept-Ranges`, `206` for `Range: bytes=N-`), so WiiMC, WiiMC+ and WiiMC-SS can rewind and fast-forward past the part already downloaded. yt-dlp only resolves the direct address of format 18 (or another single-file MP4 up to 480p); every range is fetched from YouTube through the same proxy. Lives, DASH/HLS-only videos, videos whose `moov` is larger than `MOOV_REMUX_BYTES`, and any error fall back to the pipe below (no seeking past the buffer). Contributed by a user.
+
+Every video in a PLX list (search, channel) gets a `subtitle=<server>/subs/wii/?q=<id>` field after its `URL=`. Players that don't know it ignore it; WiiMC+ appends `&lang=<its language>` and loads it as an external subtitle. yt-dlp picks one track (written ones before automatic, the language asked, else English, else any) and the WebVTT is converted to SRT, which the Wii's MPlayer reads; YouTube's automatic captions repeat each line, so each line is kept once. Contributed by a user.
 
 Page 1 of a search also lists up to two matching channels ("Channel: ...") on top; opening one shows its videos. Channel lookup was contributed by a user.
 

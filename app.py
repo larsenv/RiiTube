@@ -496,6 +496,114 @@ ONLINEMEDIA_XML = """<?xml version="1.0" ?>
 def onlinemedia_xml():
     return Response(ONLINEMEDIA_XML, mimetype="application/xml")
 
+# --- Subtitles (contributed by a user, adapted) ---
+# Every YouTube video in a PLX list gets "subtitle=<server>/subs/wii/?q=<id>" (players that do not know
+# the field ignore it; WiiMC+ adds &lang=xx and loads it). Served as SRT: the old MPlayer reads SRT, not WebVTT.
+_subs = {}  # (id, lang) -> (time, srt or None)
+
+def vtt_to_srt(vtt):
+    """WebVTT (YouTube's) to SRT. YouTube's automatic subtitles say each line
+    twice: a cue with the words timed one by one (<00:00:01.234><c> word</c>)
+    under the line before, then a 10 ms cue with the two lines. Kept: each line
+    once, from when it starts until the next one."""
+    cues = []
+    # blocks end at an empty line; YouTube's lines of a single space are text
+    blocks = re.split(r'\n\n+', vtt.replace('\r', ''))
+    for b in blocks:
+        lines = b.strip().split('\n')
+        for i, l in enumerate(lines):
+            m = re.match(r'(\d+:)?(\d\d):(\d\d)\.(\d{3})\s+-->\s+(\d+:)?(\d\d):(\d\d)\.(\d{3})', l)
+            if m:
+                def ms(h, mi, se, f):
+                    return ((int(h[:-1]) if h else 0) * 3600 + int(mi) * 60 + int(se)) * 1000 + int(f)
+                start, end = ms(*m.group(1, 2, 3, 4)), ms(*m.group(5, 6, 7, 8))
+                text = [re.sub(r'<[^>]*>', '', t).strip() for t in lines[i + 1:]]
+                text = [t for t in text if t]
+                if text and end - start > 50:  # the 10 ms repeats out
+                    cues.append([start, end, text])
+                break
+    out, prev = [], []
+    for start, end, text in cues:
+        new = [t for t in text if t not in prev]  # the line rolled up from before: once
+        prev = text
+        if not new:
+            continue
+        if out and out[-1][1] > start:
+            out[-1][1] = start  # until the next line
+        out.append([start, end, new])
+
+    def ts(v):
+        return '%02d:%02d:%02d,%03d' % (v // 3600000, v // 60000 % 60, v // 1000 % 60, v % 1000)
+    return ''.join('%d\n%s --> %s\n%s\n\n' % (n, ts(a), ts(b), '\n'.join(t))
+                   for n, (a, b, t) in enumerate(out, 1))
+
+def _pick_track(info, lang):
+    """The VTT url of the best track: written ones before automatic, the language asked, else English, else any.
+    Only the one track is fetched (many at once makes YouTube answer 429)."""
+    manual, auto = info.get("subtitles") or {}, info.get("automatic_captions") or {}
+    def find(tracks, code):
+        for c in tracks:
+            if c == code or c.startswith(code + "-"):
+                return c
+    for tracks in (manual, auto):
+        for want in ([lang] if lang else []) + ["en"]:
+            c = find(tracks, want)
+            if c: return next((f["url"] for f in tracks[c] if f.get("ext") == "vtt"), None)
+    c = next(iter(manual), None) or next((k for k in auto if k.endswith("-orig")), None)  # no translated automatic ones
+    tracks = manual if c in manual else auto
+    return next((f["url"] for f in tracks.get(c, []) if f.get("ext") == "vtt"), None)
+
+def video_subtitles(vid, lang):
+    """The SRT of a video's subtitles, or None."""
+    key = (vid, lang)
+    kept = _subs.get(key)
+    if kept and time.time() - kept[0] < (DIRECT_KEEP if kept[1] else 300):  # "none" is only kept 5 minutes: it may be a hiccup
+        return kept[1]
+    srt = None
+    if not _youtube_download_slots.acquire(timeout=SLOT_WAIT_SECONDS):
+        return None
+    try:
+        for attempt in range(2):
+            proxy = get_proxy(force_refresh=attempt > 0)
+            opts = {"quiet": True, "no_warnings": True, "skip_download": True, "ignore_no_formats_error": True,
+                    "nocheckcertificate": True, "socket_timeout": 15,
+                    "extractor_args": {"youtube": {"player_client": ["mweb"] if attempt == 0 else ["mweb", "web_embedded", "android"]},
+                                       "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}}}
+            if proxy: opts["proxy"] = proxy
+            if attempt and os.path.exists(COOKIE_FILE): opts["cookiefile"] = COOKIE_FILE
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+                    track = _pick_track(info, lang)
+                    if not track:
+                        logger.info(f"subtitles {vid}: no track (manual {list(info.get('subtitles') or [])[:3]}, automatic {len(info.get('automatic_captions') or {})})")
+                        break  # reached YouTube: no subtitles is a real answer
+                    vtt = ydl.urlopen(track).read()  # yt-dlp's own downloader: proxy, cookies, impersonation
+                srt = vtt_to_srt(vtt.decode("utf-8", "replace")) or None
+                logger.info(f"subtitles {vid}: {len(vtt)} bytes of VTT, {len(srt or '')} of SRT (attempt {attempt+1})")
+                if srt: break  # an empty answer is retried once with the other client and the cookies
+            except Exception as e:
+                logger.warning(f"subtitles {vid} (attempt {attempt+1}/2): {str(e).splitlines()[0][:150]}")
+    finally:
+        _youtube_download_slots.release()
+    if len(_subs) > 500: _subs.clear()
+    _subs[key] = (time.time(), srt)
+    return srt
+
+@app.route("/subs/wii/")
+def subs_wii():
+    vid, lang = request.args.get("q", ""), request.args.get("lang", "")[:8]
+    if not VIDEO_ID_RE.fullmatch(vid) or not re.fullmatch(r"[A-Za-z-]*", lang):
+        return Response(status=400)
+    try:
+        srt = video_subtitles(vid, lang)
+    except Exception as e:
+        logger.warning(f"subtitles {vid}: {e}")
+        srt = None
+    logger.info(f"subtitles {vid} ({lang or 'any'}): {len(srt) if srt else 'none'}")
+    if not srt: return Response(status=404)
+    return Response(srt, mimetype="text/plain", content_type="text/plain;charset=UTF-8")  # .srt: old servers send this
+
 # --- Seekable YouTube video (contributed by a user, adapted) ---
 # yt-dlp only resolves the address of the video's own MP4 (format 18, or another MP4 with sound and
 # picture in one file); it is then served as a normal file (Content-Length, Accept-Ranges, 206), each
@@ -633,6 +741,8 @@ def _plx_entry(kind, name, url, thumb=None, duration=None):
         lines.append(f"thumb={thumb}")
     if duration:
         lines.append(f"duration={duration}")
+    if kind == "video":
+        lines.append(f"subtitle={request.host_url}subs/wii/?q={url.rsplit('q=', 1)[1]}")
     return lines
 
 # --- YouTube channels (contributed by a user, adapted to RiiTube's yt-dlp setup) ---
