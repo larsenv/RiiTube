@@ -18,6 +18,8 @@ RiiTube is a small Flask app that:
 | `/wiimc/?channel=<name>&page=<n>` | A YouTube channel's latest videos, 20 per page (PLX). Name can be `@handle`, a channel name, a `UC...` id or a channel URL |
 | `/video/wii/?q=<id>&site=<youtube\|dailymotion\|vimeo>` | Streams the video |
 
+YouTube videos are served as a normal MP4 (`Content-Length`, `Accept-Ranges`, `206` for `Range: bytes=N-`), so WiiMC, WiiMC+ and WiiMC-SS can rewind and fast-forward past the part already downloaded. yt-dlp only resolves the direct address of format 18 (or another single-file MP4 up to 480p); every range is fetched from YouTube through the same proxy. Lives, DASH/HLS-only videos, videos whose `moov` is larger than `MOOV_REMUX_BYTES`, and any error fall back to the pipe below (no seeking past the buffer). Contributed by a user.
+
 Page 1 of a search also lists up to two matching channels ("Channel: ...") on top; opening one shows its videos. Channel lookup was contributed by a user.
 
 Search results include **Next page**, **Previous page** and **New search** entries. They use WiiMC's PLX format so page links open as playlists while videos stay playable with thumbnails. YouTube gives no total page count, so a nonempty page offers the next one, and an empty page lets you go back or start a new search. A failed page can be retried in place. Video IDs are validated before they reach playback and thumbnail URLs.

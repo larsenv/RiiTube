@@ -496,9 +496,134 @@ ONLINEMEDIA_XML = """<?xml version="1.0" ?>
 def onlinemedia_xml():
     return Response(ONLINEMEDIA_XML, mimetype="application/xml")
 
+# --- Seekable YouTube video (contributed by a user, adapted) ---
+# yt-dlp only resolves the address of the video's own MP4 (format 18, or another MP4 with sound and
+# picture in one file); it is then served as a normal file (Content-Length, Accept-Ranges, 206), each
+# Range asked to googlevideo, so the Wii can seek past what has been downloaded. Anything that does
+# not fit (live, DASH/HLS, no ranges, big moov, errors) falls back to stream_video as before.
+DIRECT_FORMAT = "18/best[ext=mp4][height<=480][vcodec!=none][acodec!=none]/best[ext=mp4][vcodec!=none][acodec!=none]"
+DIRECT_KEEP = 3 * 3600      # googlevideo addresses last about 6 hours
+DIRECT_FAIL_KEEP = 60       # a video that cannot be served this way is not retried for a minute
+_direct = {}                # video id -> (time, url, headers, size, proxy) or (time, None)
+_direct_lock = threading.Lock()
+
+def _proxies(proxy):
+    return {"http": proxy, "https": proxy} if proxy else None
+
+def resolve_direct(vid, again=False):
+    """(url, headers, size, proxy) of the video's MP4, or None to stream as before."""
+    with _direct_lock:
+        kept = _direct.get(vid)
+    if kept and not again and time.time() - kept[0] < (DIRECT_KEEP if kept[1] else DIRECT_FAIL_KEEP):
+        return kept[1:] if kept[1] else None
+    if not _youtube_download_slots.acquire(timeout=SLOT_WAIT_SECONDS):
+        return None
+    try:
+        result = None
+        for attempt in range(2):
+            proxy = get_proxy(force_refresh=attempt > 0)
+            opts = {"quiet": True, "no_warnings": True, "format": DIRECT_FORMAT, "skip_download": True,
+                    "nocheckcertificate": True, "socket_timeout": 15,
+                    "extractor_args": {"youtube": {"player_client": ["mweb"] if attempt == 0 else ["mweb", "web_embedded", "android"]},
+                                       "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}}}
+            if proxy: opts["proxy"] = proxy
+            if attempt and os.path.exists(COOKIE_FILE): opts["cookiefile"] = COOKIE_FILE
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+                if info.get("is_live") or not info.get("url") or info.get("protocol", "https") not in ("http", "https"):
+                    break  # a live, or a format in pieces: stream as before
+                url, headers = info["url"], dict(info.get("http_headers") or {})
+                # the first 64 KB give the total size (Content-Range) and the moov box
+                r = requests.get(url, headers={**headers, "Range": "bytes=0-65535"}, proxies=_proxies(proxy), timeout=30)
+                cr = r.headers.get("Content-Range", "")
+                if r.status_code != 206 or "/" not in cr:
+                    break  # no byte ranges there
+                if _moov_size(r.content) > MOOV_REMUX_BYTES:
+                    break  # big index: stream_video remuxes it to fragmented MP4
+                result = (url, headers, int(cr.rsplit("/", 1)[1]), proxy)
+                break
+            except Exception as e:
+                logger.warning(f"direct {vid} (attempt {attempt+1}/2): {str(e).splitlines()[0][:150]}")
+    finally:
+        _youtube_download_slots.release()
+    with _direct_lock:
+        if len(_direct) > 500:
+            now = time.time()
+            for k in [k for k, v in _direct.items() if now - v[0] >= DIRECT_KEEP]:
+                _direct.pop(k, None)
+        _direct[vid] = (time.time(),) + result if result else (time.time(), None)
+    return result
+
+def parse_range(value, size):
+    """(first, last) of a "bytes=a-b" / "bytes=a-" / "bytes=-n" header; None if unusable."""
+    try:
+        unit, spec = value.split("=", 1)
+        if unit.strip() != "bytes" or "," in spec: return None
+        a, b = spec.strip().split("-", 1)
+        if a == "":
+            n = int(b)
+            return (max(0, size - n), size - 1) if n > 0 else None
+        first, last = int(a), (int(b) if b else size - 1)
+        if first >= size or last < first: return None
+        return first, min(last, size - 1)
+    except ValueError:
+        return None
+
+def serve_direct(vid):
+    """A Response with the video's bytes (honouring Range), or None to stream as before."""
+    try:
+        got = resolve_direct(vid)
+    except Exception as e:
+        logger.warning(f"direct {vid}: {e}")
+        return None
+    if not got: return None
+    url, headers, size, proxy = got
+    rng = request.headers.get("Range")
+    part = parse_range(rng, size) if rng else None
+    if rng and not part:
+        return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    first, last = part or (0, size - 1)
+    out = {"Content-Type": "application/octet-stream", "Accept-Ranges": "bytes", "Content-Length": str(last - first + 1)}
+    if part: out["Content-Range"] = f"bytes {first}-{last}/{size}"
+    status = 206 if part else 200
+    if request.method == "HEAD":
+        return Response(status=status, headers=out)
+    up = None
+    for attempt in range(2):
+        try:
+            up = requests.get(url, headers={**headers, "Range": f"bytes={first}-{last}"}, proxies=_proxies(proxy), stream=True, timeout=30)
+        except Exception as e:
+            logger.warning(f"direct {vid}: source error {e}")
+            return None
+        if up.status_code in (200, 206): break
+        up.close()
+        if up.status_code == 403 and attempt == 0:  # the address expired: ask again
+            got = resolve_direct(vid, again=True)
+            if not got: return None
+            url, headers, size, proxy = got
+            continue
+        logger.warning(f"direct {vid}: source answered {up.status_code}")
+        return None
+    if up.status_code != 206 and (first or last != size - 1):
+        up.close()
+        return None  # the source ignored the range: do not send wrong bytes
+    logger.info(f"direct {vid}: bytes {first}-{last} of {size}")
+    def body():
+        try:
+            for chunk in up.iter_content(65536):
+                yield chunk
+        finally:
+            up.close()
+    return Response(stream_with_context(body()), status=status, headers=out)
+
 @app.route("/video/wii/")
 def video_wii():
     q, site = request.args.get("q", ""), request.args.get("site", "youtube")
+    if site == "youtube" and VIDEO_ID_RE.fullmatch(q):
+        resp = serve_direct(q)
+        if resp is not None:
+            return resp
     url = f"https://player.vimeo.com/video/{q}" if site == "vimeo" else (f"https://www.dailymotion.com/video/{q}" if site == "dailymotion" else f"https://www.youtube.com/watch?v={q}")
     return Response(stream_with_context(stream_video(url)), mimetype="application/octet-stream")
 
