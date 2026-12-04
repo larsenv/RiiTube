@@ -875,10 +875,10 @@ def wiimc_dailymotion():
     playlist = ["version=1", f"title=Dailymotion search - page {page}"]
     if q:
         try:
-            r = requests.get("https://api.dailymotion.com/videos", timeout=15, params={
-                "search": q, "page": page, "limit": SEARCH_PAGE_SIZE, "fields": "id,title,duration,thumbnail_240_url"})
-            r.raise_for_status()
-            data = r.json()
+            with requests.get("https://api.dailymotion.com/videos", timeout=15, params={
+                "search": q, "page": page, "limit": SEARCH_PAGE_SIZE, "fields": "id,title,duration,thumbnail_240_url"}) as r:
+                r.raise_for_status()
+                data = r.json()
         except Exception as e:
             logger.warning(f"dailymotion search {q!r}: {_err(e)}")
             return Response("\n".join(playlist + _plx_entry("playlist", "Search failed - select to retry", url(page))
