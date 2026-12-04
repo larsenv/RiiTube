@@ -1,4 +1,4 @@
-import os, re, signal, struct, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings
+import os, re, signal, struct, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings, html
 from flask import Flask, request, Response, stream_with_context
 from dotenv import load_dotenv
 import requests, sentry_sdk, yt_dlp
@@ -219,10 +219,11 @@ def _pump(head, src, dst):
     except (BrokenPipeError, ValueError, OSError):
         pass
     finally:
-        try:
-            dst.close()
-        except Exception:
-            pass
+        for pipe in (dst, src):
+            try:
+                pipe.close()
+            except Exception:
+                pass
 
 def stream_video(url):
     is_dailymotion = "dailymotion.com" in url or "dai.ly" in url
@@ -324,12 +325,18 @@ def stream_video(url):
             filtered_out = threading.Event()
             def log_stderr(p, name):
                 if p and p.stderr:
-                    for line in iter(p.stderr.readline, b''):
-                        text = line.decode(errors="replace").strip()
-                        if text:
-                            if "does not pass filter" in text:
-                                filtered_out.set()
-                            logger.info(f"[{name}] {text}")
+                    try:
+                        for line in iter(p.stderr.readline, b''):
+                            text = line.decode(errors="replace").strip()
+                            if text:
+                                if "does not pass filter" in text:
+                                    filtered_out.set()
+                                logger.info(f"[{name}] {text}")
+                    finally:
+                        try:
+                            p.stderr.close()
+                        except Exception:
+                            pass
 
             stderr_thread = threading.Thread(
                 target=log_stderr, args=(proc, "yt-dlp"), daemon=True
@@ -387,6 +394,11 @@ def stream_video(url):
                     return
             finally:
                 watchdog.cancel()
+                try:
+                    if source_stdout:
+                        source_stdout.close()
+                except Exception:
+                    pass
                 for child in [ffmpeg_proc, proc]:
                     _terminate_group(child)
 
@@ -530,7 +542,7 @@ def vtt_to_srt(vtt):
                 def ms(h, mi, se, f):
                     return ((int(h[:-1]) if h else 0) * 3600 + int(mi) * 60 + int(se)) * 1000 + int(f)
                 start, end = ms(*m.group(1, 2, 3, 4)), ms(*m.group(5, 6, 7, 8))
-                text = [re.sub(r'<[^>]*>', '', t).strip() for t in lines[i + 1:]]
+                text = [html.unescape(re.sub(r'<[^>]*>', '', t)).strip() for t in lines[i + 1:]]
                 text = [t for t in text if t]
                 if text and end - start > 50:  # the 10 ms repeats out
                     cues.append([start, end, text])
@@ -588,6 +600,8 @@ def video_subtitles(vid, lang):
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+                    if not info:
+                        break
                     track = _pick_track(info, lang)
                     if not track:
                         logger.info(f"subtitles {vid}: no track (manual {list(info.get('subtitles') or [])[:3]}, automatic {len(info.get('automatic_captions') or {})})")
@@ -654,7 +668,7 @@ def resolve_direct(vid, again=False):
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-                if info.get("is_live") or not info.get("url") or info.get("protocol", "https") not in ("http", "https"):
+                if not info or info.get("is_live") or not info.get("url") or info.get("protocol", "https") not in ("http", "https"):
                     break  # a live, or a format in pieces: stream as before
                 url, headers = info["url"], dict(info.get("http_headers") or {})
                 # the first 64 KB give the total size (Content-Range) and the moov box
@@ -680,6 +694,8 @@ def resolve_direct(vid, again=False):
 
 def parse_range(value, size):
     """(first, last) of a "bytes=a-b" / "bytes=a-" / "bytes=-n" header; None if unusable."""
+    if size <= 0:
+        return None
     try:
         unit, spec = value.split("=", 1)
         if unit.strip() != "bytes" or "," in spec: return None
@@ -798,7 +814,7 @@ def find_channel(name):
     with _channel_lock:
         if key in _channel_cache:
             return _channel_cache[key]
-    entries = list(_channel_search(name, "1").get("entries") or [])
+    entries = list((_channel_search(name, "1") or {}).get("entries") or [])
     resolved = entries[0].get("url") if entries else None
     with _channel_lock:
         if len(_channel_cache) > 500:
@@ -809,7 +825,7 @@ def find_channel(name):
 def search_channels(query, n):
     """First n channels YouTube finds for the words: [(name, channel id)]."""
     found = []
-    for e in _channel_search(query, "1-%d" % n).get("entries") or []:
+    for e in (_channel_search(query, "1-%d" % n) or {}).get("entries") or []:
         cid, title = e.get("channel_id") or e.get("id"), e.get("title") or e.get("channel")
         if title and isinstance(cid, str) and cid.startswith("UC"):
             found.append((title, cid))
@@ -824,7 +840,7 @@ def channel_page(name, page):
     if channel:
         first = (page - 1) * SEARCH_PAGE_SIZE + 1
         # one extra entry tells whether a next page exists
-        info = _flat(channel + "/videos", "%d-%d" % (first, first + SEARCH_PAGE_SIZE))
+        info = _flat(channel + "/videos", "%d-%d" % (first, first + SEARCH_PAGE_SIZE)) or {}
         title = info.get("channel") or info.get("uploader") or name
         videos = [e for e in info.get("entries") or [] if isinstance(e.get("id"), str) and VIDEO_ID_RE.fullmatch(e["id"])]
     playlist = ["version=1", f"title={title} - page {page}" if channel else f"title=Channel not found: {name}"]
@@ -989,8 +1005,10 @@ async def refresh_cookies_async():
                 logger.info(f"Successfully refreshed cookies for {url}")
             except Exception as e: logger.warning(f"Cookie refresh failed for {url}: {e}")
             finally: await ctx.close()
-        await refresh("https://www.youtube.com", COOKIE_FILE)
-        await browser.close()
+        try:
+            await refresh("https://www.youtube.com", COOKIE_FILE)
+        finally:
+            await browser.close()
 
 def cookie_loop():
     time.sleep(10)
