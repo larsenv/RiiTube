@@ -202,6 +202,8 @@ def _moov_size(head):
             if i + 16 > len(head):
                 return 0
             size = struct.unpack(">Q", head[i + 8:i + 16])[0]
+            if size < 16:
+                return 0
         if kind == b"moov":
             return size
         if kind == b"mdat" or size < 8:
@@ -1012,8 +1014,9 @@ def _wiimc_search_or_list():
 
 def start_pot_provider():
     pot_dir = os.getenv("POT_PROVIDER_DIR", "/root/projects/bgutil-ytdlp-pot-provider/server")
-    if os.path.exists("/usr/local/bin/deno") and os.path.isdir(pot_dir):
-        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", os.path.join(pot_dir, "src/main.ts"), "--port", "4416"], cwd=pot_dir, stdout=subprocess.DEVNULL)
+    pot_main = os.path.join(pot_dir, "src", "main.ts")
+    if os.path.exists("/usr/local/bin/deno") and os.path.exists(pot_main):
+        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", pot_main, "--port", "4416"], cwd=pot_dir, stdout=subprocess.DEVNULL)
 
 async def refresh_cookies_async():
     from playwright.async_api import async_playwright
