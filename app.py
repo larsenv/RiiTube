@@ -169,7 +169,8 @@ def get_proxy(force_refresh=False):
             server = random.choice(candidates)
             try:
                 # Fetch a healthy host. A retry explicitly excludes the host that just failed.
-                resp = requests.get("https://assets.windscribe.com/serverlist/firefox/1/1", headers={"User-Agent": "Mozilla/5.0"}, timeout=5).json()
+                with requests.get("https://assets.windscribe.com/serverlist/firefox/1/1", headers={"User-Agent": "Mozilla/5.0"}, timeout=5) as r:
+                    resp = r.json()
                 us_hosts = []
                 for loc in resp.get("data", []):
                     if loc.get("country_code") == "US":
@@ -606,7 +607,8 @@ def video_subtitles(vid, lang):
                     if not track:
                         logger.info(f"subtitles {vid}: no track (manual {list(info.get('subtitles') or [])[:3]}, automatic {len(info.get('automatic_captions') or {})})")
                         break  # reached YouTube: no subtitles is a real answer
-                    vtt = ydl.urlopen(track).read()  # yt-dlp's own downloader: proxy, cookies, impersonation
+                    with ydl.urlopen(track) as resp:  # yt-dlp's own downloader: proxy, cookies, impersonation
+                        vtt = resp.read()
                 srt = vtt_to_srt(vtt.decode("utf-8", "replace")) or None
                 logger.info(f"subtitles {vid}: {len(vtt)} bytes of VTT, {len(srt or '')} of SRT (attempt {attempt+1})")
                 if srt: break  # an empty answer is retried once with the other client and the cookies
@@ -989,19 +991,30 @@ async def refresh_cookies_async():
                 await page.goto(url, wait_until="networkidle", timeout=90000)
                 await asyncio.sleep(10)
                 cookies = await ctx.cookies()
+                cookie_dir = os.path.dirname(os.path.abspath(f))
+                if cookie_dir:
+                    os.makedirs(cookie_dir, exist_ok=True)
                 tmp_f = f"{f}.tmp"
-                with open(tmp_f, "w") as f_obj:
-                    f_obj.write("# Netscape HTTP Cookie File\n")
-                    for c in cookies:
-                        exp = int(c.get("expires", time.time() + 31536000))
-                        domain = c.get("domain", "")
-                        is_domain = "TRUE" if domain.startswith(".") else "FALSE"
-                        path = c.get("path", "")
-                        secure = "TRUE" if c.get("secure", False) else "FALSE"
-                        name = c.get("name", "")
-                        value = c.get("value", "")
-                        f_obj.write(f"{domain}\t{is_domain}\t{path}\t{secure}\t{exp}\t{name}\t{value}\n")
-                os.replace(tmp_f, f)
+                try:
+                    with open(tmp_f, "w") as f_obj:
+                        f_obj.write("# Netscape HTTP Cookie File\n")
+                        for c in cookies:
+                            exp = int(c.get("expires", time.time() + 31536000))
+                            domain = c.get("domain", "")
+                            is_domain = "TRUE" if domain.startswith(".") else "FALSE"
+                            path = c.get("path", "")
+                            secure = "TRUE" if c.get("secure", False) else "FALSE"
+                            name = c.get("name", "")
+                            value = c.get("value", "")
+                            f_obj.write(f"{domain}\t{is_domain}\t{path}\t{secure}\t{exp}\t{name}\t{value}\n")
+                    os.replace(tmp_f, f)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp_f):
+                            os.remove(tmp_f)
+                    except OSError:
+                        pass
+                    raise
                 logger.info(f"Successfully refreshed cookies for {url}")
             except Exception as e: logger.warning(f"Cookie refresh failed for {url}: {e}")
             finally: await ctx.close()
