@@ -2,8 +2,6 @@ flask
 requests
 python-dotenv
 sentry-sdk[flask]
-dailymotion
-PyVimeo
 yt-dlp
 curl_cffi<0.15
 playwright

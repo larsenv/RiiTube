@@ -11,11 +11,12 @@ RiiTube is a small Flask app that:
 
 | Path | Purpose |
 | --- | --- |
-| `/onlinemedia.xml` | WiiMC online media menu (YouTube, Dailymotion, Vimeo, radio) |
+| `/onlinemedia.xml` | WiiMC online media menu (YouTube, Dailymotion search, Vimeo, radio) |
 | `/wiimc/` | Most popular videos (M3U) |
 | `/wiimc/?trending=1` | Trending videos (M3U) |
 | `/wiimc/?q=<query>&page=<n>` | YouTube search (PLX, paginated) |
 | `/wiimc/?channel=<name>&page=<n>` | A YouTube channel's latest videos, 20 per page (PLX). Name can be `@handle`, a channel name, a `UC...` id or a channel URL |
+| `/wiimc/dailymotion/?q=<query>&page=<n>` | Dailymotion search (PLX, paginated) |
 | `/video/wii/?q=<id>&site=<youtube\|dailymotion\|vimeo>` | Streams the video |
 | `/subs/wii/?q=<id>[&lang=xx]` | Subtitles of a YouTube video as SRT (404 if there are none) |
 

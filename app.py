@@ -58,7 +58,8 @@ FAST_FIRST_ATTEMPT = os.getenv("FAST_FIRST_ATTEMPT") == "1"  # experimental: 403
 FAST_YTDLP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytdlp_fast.py")
 
 # Set NO_PROXY globally
-os.environ["NO_PROXY"] = "127.0.0.1,localhost,::1,10.126.200.241"
+NO_PROXY_LIST = os.getenv("NO_PROXY_LIST", "127.0.0.1,localhost,::1,10.126.200.241")
+os.environ["NO_PROXY"] = NO_PROXY_LIST
 
 if os.getenv("SENTRY_DSN"):
     sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"), integrations=[FlaskIntegration()], traces_sample_rate=0)
@@ -288,7 +289,7 @@ def stream_video(url):
                 cmd.extend(["--cookies", cookie_file])
 
             env = os.environ.copy()
-            env["NO_PROXY"] = "127.0.0.1,localhost,::1,10.126.200.241"
+            env["NO_PROXY"] = NO_PROXY_LIST
             if proxy:
                 env["HTTP_PROXY"] = proxy
                 env["HTTPS_PROXY"] = proxy
@@ -296,7 +297,7 @@ def stream_video(url):
                 env.pop("HTTP_PROXY", None)
                 env.pop("HTTPS_PROXY", None)
 
-            cmd.extend(["--no-check-certificate", "--socket-timeout", "30"])
+            cmd.extend(["--no-check-certificate", "--socket-timeout", "30", "--no-playlist"])
             if is_youtube:
                 # Live broadcasts have no fixed-length format and would otherwise be
                 # piped indefinitely. Finished streams/premieres (was_live) are normal VODs.
@@ -459,9 +460,6 @@ ONLINEMEDIA_XML = """<?xml version="1.0" ?>
   <folder name="Dailymotion">
     <link name="Dailymotion - Search" type="search" addr="http://riitube.rc24.xyz/wiimc/dailymotion/?q="/>
   </folder>
-  <folder name="Vimeo">
-    <link name="Vimeo - Search" type="search" addr="http://riitube.rc24.xyz/wiimc/vimeo/?q="/>
-  </folder>
   <folder name="Radio">
     <folder name="181.fm">
       <folder name="90's Alternative">
@@ -613,7 +611,7 @@ def video_subtitles(vid, lang):
                 logger.info(f"subtitles {vid}: {len(vtt)} bytes of VTT, {len(srt or '')} of SRT (attempt {attempt+1})")
                 if srt: break  # an empty answer is retried once with the other client and the cookies
             except Exception as e:
-                logger.warning(f"subtitles {vid} (attempt {attempt+1}/2): {str(e).splitlines()[0][:150]}")
+                logger.warning(f"subtitles {vid} (attempt {attempt+1}/2): {_err(e)[:150]}")
     finally:
         _youtube_download_slots.release()
     with _subs_lock:
@@ -683,7 +681,7 @@ def resolve_direct(vid, again=False):
                     result = (url, headers, int(cr.rsplit("/", 1)[1]), proxy)
                     break
             except Exception as e:
-                logger.warning(f"direct {vid} (attempt {attempt+1}/2): {str(e).splitlines()[0][:150]}")
+                logger.warning(f"direct {vid} (attempt {attempt+1}/2): {_err(e)[:150]}")
     finally:
         _youtube_download_slots.release()
     with _direct_lock:
@@ -776,13 +774,17 @@ def video_wii():
         return Response(status=400)
     return Response(stream_with_context(stream_video(url)), mimetype="application/octet-stream")
 
+def _err(e):
+    """First line of an exception message; some exceptions have an empty one."""
+    return (str(e).splitlines() or [type(e).__name__])[0]
+
 def _plx_entry(kind, name, url, thumb=None, duration=None):
     lines = ["", f"type={kind}", "name=" + " ".join(str(name).splitlines()), f"URL={url}"]
     if thumb:
         lines.append(f"thumb={thumb}")
     if duration:
         lines.append(f"duration={duration}")
-    if kind == "video" and "q=" in url:
+    if kind == "video" and "q=" in url and "site=" not in url:  # subtitles are YouTube-only
         lines.append(f"subtitle={request.host_url}subs/wii/?q={url.rsplit('q=', 1)[1]}")
     return lines
 
@@ -818,6 +820,8 @@ def find_channel(name):
             return _channel_cache[key]
     entries = list((_channel_search(name, "1") or {}).get("entries") or [])
     resolved = entries[0].get("url") if entries else None
+    if not resolved:
+        return None  # not cached: an empty answer may be a YouTube hiccup
     with _channel_lock:
         if len(_channel_cache) > 500:
             _channel_cache.clear()
@@ -857,6 +861,40 @@ def channel_page(name, page):
     playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/?channel=")
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
 
+@app.route("/wiimc/dailymotion/")
+def wiimc_dailymotion():
+    """Dailymotion search as PLX, from its public API (no key needed)."""
+    q = request.args.get("q", "").strip()
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        page = 1
+    def url(p): return f"{request.host_url}wiimc/dailymotion/?" + urllib.parse.urlencode({"q": q, "page": p})
+    playlist = ["version=1", f"title=Dailymotion search - page {page}"]
+    if q:
+        try:
+            r = requests.get("https://api.dailymotion.com/videos", timeout=15, params={
+                "search": q, "page": page, "limit": SEARCH_PAGE_SIZE, "fields": "id,title,duration,thumbnail_240_url"})
+            r.raise_for_status()
+            data = r.json()
+        except Exception as e:
+            logger.warning(f"dailymotion search {q!r}: {_err(e)}")
+            return Response("\n".join(playlist + _plx_entry("playlist", "Search failed - select to retry", url(page))
+                                      + _plx_entry("search", "New search", f"{request.host_url}wiimc/dailymotion/?q=")) + "\n",
+                            mimetype="text/plain", content_type="text/plain;charset=UTF-8")
+        if page > 1:
+            playlist += _plx_entry("playlist", f"Previous page ({page - 1})", url(page - 1))
+        for v in data.get("list") or []:
+            if isinstance(v.get("id"), str) and re.fullmatch(r"[A-Za-z0-9]+", v["id"]):
+                d = v.get("duration")
+                playlist += _plx_entry("video", v.get("title") or v["id"], f"{request.host_url}video/wii/?q={v['id']}&site=dailymotion",
+                                       (v.get("thumbnail_240_url") or "").replace("https://", "http://") or None,
+                                       int(d) if isinstance(d, (int, float)) else None)
+        if data.get("has_more"):
+            playlist += _plx_entry("playlist", f"Next page ({page + 1})", url(page + 1))
+    playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/dailymotion/?q=")
+    return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
+
 @app.route("/wiimc/")
 def wiimc_youtube():
     if "channel" in request.args:
@@ -869,7 +907,7 @@ def wiimc_youtube():
         except Exception as e:
             logger.warning(f"channel {request.args['channel']!r}: {e}")
             return Response("version=1\ntitle=Error: %s\n\ntype=search\nname=New search\nURL=%swiimc/?channel=\n" % (
-                str(e).splitlines()[0][:80], request.host_url), mimetype="text/plain", content_type="text/plain;charset=UTF-8")
+                _err(e)[:80], request.host_url), mimetype="text/plain", content_type="text/plain;charset=UTF-8")
     return _wiimc_search_or_list()
 
 def _wiimc_search_or_list():
@@ -973,8 +1011,9 @@ def _wiimc_search_or_list():
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
 
 def start_pot_provider():
-    if os.path.exists("/usr/local/bin/deno"):
-        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", "/root/projects/bgutil-ytdlp-pot-provider/server/src/main.ts", "--port", "4416"], cwd="/root/projects/bgutil-ytdlp-pot-provider/server", stdout=subprocess.DEVNULL)
+    pot_dir = os.getenv("POT_PROVIDER_DIR", "/root/projects/bgutil-ytdlp-pot-provider/server")
+    if os.path.exists("/usr/local/bin/deno") and os.path.isdir(pot_dir):
+        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", os.path.join(pot_dir, "src/main.ts"), "--port", "4416"], cwd=pot_dir, stdout=subprocess.DEVNULL)
 
 async def refresh_cookies_async():
     from playwright.async_api import async_playwright
