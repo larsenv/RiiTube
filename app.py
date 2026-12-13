@@ -1,4 +1,4 @@
-import os, re, signal, struct, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings, html
+import os, re, signal, struct, subprocess, urllib.parse, threading, time, asyncio, random, sys, logging, warnings, html, queue, weakref, collections
 from flask import Flask, request, Response, stream_with_context
 from dotenv import load_dotenv
 import requests, sentry_sdk, yt_dlp
@@ -649,12 +649,45 @@ _direct_lock = threading.Lock()
 def _proxies(proxy):
     return {"http": proxy, "https": proxy} if proxy else None
 
-def resolve_direct(vid, again=False):
-    """(url, headers, size, proxy) of the video's MP4, or None to stream as before."""
+class _VLock:
+    __slots__ = ("lock", "__weakref__")
+    def __init__(self):
+        self.lock = threading.Lock()
+_vid_locks = weakref.WeakValueDictionary()  # an entry lives only while some caller holds it
+
+def _vid_lock(vid):
+    with _direct_lock:
+        vl = _vid_locks.get(vid)
+        if vl is None:
+            vl = _VLock()
+            _vid_locks[vid] = vl
+    return vl
+
+def _direct_fresh(vid, since=None):
+    """(True, answer) when the cache holds a usable answer; with since, only one stored after it."""
     with _direct_lock:
         kept = _direct.get(vid)
-    if kept and not again and time.time() - kept[0] < (DIRECT_KEEP if kept[1] else DIRECT_FAIL_KEEP):
-        return kept[1:] if kept[1] else None
+    if kept and (kept[0] >= since if since is not None
+                 else time.time() - kept[0] < (DIRECT_KEEP if kept[1] else DIRECT_FAIL_KEEP)):
+        return True, (kept[1:] if kept[1] else None)
+    return False, None
+
+def resolve_direct(vid, again=False):
+    """(url, headers, size, proxy) of the video's MP4, or None to stream as before.
+    One resolve per video at a time: a click while the video is being pre-warmed, or the
+    Wii's parallel requests, wait for it and share the answer."""
+    started = time.time()
+    hit, got = _direct_fresh(vid, started if again else None)
+    if hit:
+        return got
+    vl = _vid_lock(vid)
+    with vl.lock:
+        hit, got = _direct_fresh(vid, started if again else None)
+        if hit:
+            return got
+        return _resolve_direct_fetch(vid)
+
+def _resolve_direct_fetch(vid):
     if not _youtube_download_slots.acquire(timeout=SLOT_WAIT_SECONDS):
         return None
     try:
@@ -663,22 +696,28 @@ def resolve_direct(vid, again=False):
             proxy = get_proxy(force_refresh=attempt > 0)
             opts = {"quiet": True, "no_warnings": True, "format": DIRECT_FORMAT, "skip_download": True,
                     "nocheckcertificate": True, "socket_timeout": 15,
-                    "extractor_args": {"youtube": {"player_client": ["mweb"] if attempt == 0 else ["mweb", "web_embedded", "android"]},
+                    "extractor_args": {"youtube": {"player_client": ["mweb", "web_embedded", "android"]},
                                        "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}}}
             if proxy: opts["proxy"] = proxy
             if attempt and os.path.exists(COOKIE_FILE): opts["cookiefile"] = COOKIE_FILE
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
-                if not info or info.get("is_live") or not info.get("url") or info.get("protocol", "https") not in ("http", "https"):
-                    break  # a live, or a format in pieces: stream as before
+                if not info or info.get("is_live"):
+                    break  # a live: stream as before
+                if not info.get("url") or info.get("protocol", "https") not in ("http", "https"):
+                    # a format in pieces from this client set: the wider second attempt usually finds the plain MP4
+                    logger.info(f"direct {vid} (attempt {attempt+1}/2): no plain MP4 (format {info.get('format_id')}, protocol {info.get('protocol')})")
+                    continue
                 url, headers = info["url"], dict(info.get("http_headers") or {})
                 # the first 64 KB give the total size (Content-Range) and the moov box
                 with requests.get(url, headers={**headers, "Range": "bytes=0-65535"}, proxies=_proxies(proxy), timeout=30) as r:
                     cr = r.headers.get("Content-Range", "")
                     if r.status_code != 206 or "/" not in cr:
-                        break  # no byte ranges there
+                        logger.info(f"direct {vid} (attempt {attempt+1}/2): no byte ranges (HTTP {r.status_code})")
+                        continue
                     if _moov_size(r.content) > MOOV_REMUX_BYTES:
+                        logger.info(f"direct {vid}: index too big, streaming with remux")
                         break  # big index: stream_video remuxes it to fragmented MP4
                     result = (url, headers, int(cr.rsplit("/", 1)[1]), proxy)
                     break
@@ -711,25 +750,9 @@ def parse_range(value, size):
     except ValueError:
         return None
 
-def serve_direct(vid):
-    """A Response with the video's bytes (honouring Range), or None to stream as before."""
-    try:
-        got = resolve_direct(vid)
-    except Exception as e:
-        logger.warning(f"direct {vid}: {e}")
-        return None
-    if not got: return None
+def _open_upstream(vid, got, first, last):
+    """An open (streaming) googlevideo response for bytes first-last, or None."""
     url, headers, size, proxy = got
-    rng = request.headers.get("Range")
-    part = parse_range(rng, size) if rng else None
-    if rng and not part:
-        return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
-    first, last = part or (0, size - 1)
-    out = {"Content-Type": "application/octet-stream", "Accept-Ranges": "bytes", "Content-Length": str(last - first + 1)}
-    if part: out["Content-Range"] = f"bytes {first}-{last}/{size}"
-    status = 206 if part else 200
-    if request.method == "HEAD":
-        return Response(status=status, headers=out)
     up = None
     for attempt in range(2):
         try:
@@ -749,6 +772,75 @@ def serve_direct(vid):
     if up.status_code != 206 and (first or last != size - 1):
         up.close()
         return None  # the source ignored the range: do not send wrong bytes
+    return up
+
+def _serve_prefixed(vid, got, pre, first, last, status, out):
+    """Send the cached first bytes at once and ask googlevideo for the rest meanwhile, so its
+    ~1 s tunnel set-up through the proxy overlaps with sending the cached part."""
+    head = pre[first:last + 1]  # the slice stops at the end of the cache
+    logger.info(f"direct {vid}: bytes {first}-{last} (first {len(head)} from cache)")
+    if last < len(pre):
+        return Response(head, status=status, headers=out)
+    done, lock = threading.Event(), threading.Lock()
+    state = {"up": None, "closed": False}
+    def opener():
+        up = None
+        try:
+            up = _open_upstream(vid, got, len(pre), last)
+        except Exception as e:
+            logger.warning(f"direct {vid}: background source error {_err(e)}")
+        with lock:
+            if state["closed"] and up is not None:  # the client left before it opened
+                up.close()
+                up = None
+            state["up"] = up
+        done.set()
+    threading.Thread(target=opener, daemon=True).start()
+    def body():
+        try:
+            for i in range(0, len(head), 65536):
+                yield head[i:i + 65536]
+            done.wait(35)
+            with lock:
+                up = state["up"]
+            if up is None:
+                logger.warning(f"direct {vid}: source not available after the cached part")
+                return
+            for chunk in up.iter_content(65536):
+                yield chunk
+        finally:
+            with lock:
+                state["closed"] = True
+                up = state["up"]
+            if up is not None:
+                up.close()
+    return Response(stream_with_context(body()), status=status, headers=out)
+
+def serve_direct(vid):
+    """A Response with the video's bytes (honouring Range), or None to stream as before."""
+    try:
+        got = resolve_direct(vid)
+    except Exception as e:
+        logger.warning(f"direct {vid}: {e}")
+        return None
+    if not got: return None
+    url, headers, size, proxy = got
+    rng = request.headers.get("Range")
+    part = parse_range(rng, size) if rng else None
+    if rng and not part:
+        return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    first, last = part or (0, size - 1)
+    out = {"Content-Type": "application/octet-stream", "Accept-Ranges": "bytes", "Content-Length": str(last - first + 1)}
+    if part: out["Content-Range"] = f"bytes {first}-{last}/{size}"
+    status = 206 if part else 200
+    if request.method == "HEAD":
+        return Response(status=status, headers=out)
+    pre = _prefix_get(vid) if WARM_PREFIX_BYTES else None
+    if pre and first < len(pre):
+        return _serve_prefixed(vid, got, pre, first, last, status, out)
+    up = _open_upstream(vid, got, first, last)
+    if up is None:
+        return None
     logger.info(f"direct {vid}: bytes {first}-{last} of {size}")
     def body():
         try:
@@ -757,6 +849,80 @@ def serve_direct(vid):
         finally:
             up.close()
     return Response(stream_with_context(body()), status=status, headers=out)
+
+# --- Pre-warm: resolve the top search results in the background so a click is a cache hit ---
+WARM_TOP_N = max(0, int(os.getenv("WARM_TOP_N", 3)))       # 0 turns pre-warming off
+WARM_WORKERS = max(1, int(os.getenv("WARM_WORKERS", 2)))
+_warm_q = queue.Queue(maxsize=12)
+_warm_seen, _warm_lock = {}, threading.Lock()
+
+def _prewarm(ids):
+    now = time.time()
+    for vid in ids[:WARM_TOP_N]:
+        hit, got = _direct_fresh(vid)
+        if hit and (got is None or not WARM_PREFIX_BYTES or _prefix_get(vid) is not None):
+            continue  # already ready, or known not to be served directly
+        if _recently_failed(f"https://www.youtube.com/watch?v={vid}"):
+            continue
+        with _warm_lock:
+            if now - _warm_seen.get(vid, 0) < 120:
+                continue
+            _warm_seen[vid] = now
+            if len(_warm_seen) > 500:
+                for k in [k for k, t in _warm_seen.items() if now - t >= 120]:
+                    _warm_seen.pop(k, None)
+        try:
+            _warm_q.put_nowait(vid)
+        except queue.Full:
+            return
+
+WARM_PREFIX_BYTES = max(0, int(os.getenv("WARM_PREFIX_BYTES", 1024 * 1024)))  # first bytes kept per warmed video; 0 = off
+WARM_PREFIX_MAX = max(1, int(os.getenv("WARM_PREFIX_MAX", 40)))                # videos kept (about 40 MB)
+_prefix = collections.OrderedDict()  # video id -> (time, first bytes)
+_prefix_lock = threading.Lock()
+
+def _prefix_get(vid):
+    with _prefix_lock:
+        kept = _prefix.get(vid)
+        if kept and time.time() - kept[0] < DIRECT_KEEP:
+            _prefix.move_to_end(vid)
+            return kept[1]
+        _prefix.pop(vid, None)
+    return None
+
+def _warm_prefix(vid, got):
+    url, headers, size, proxy = got
+    n = min(WARM_PREFIX_BYTES, size)
+    t = time.monotonic()
+    with requests.get(url, headers={**headers, "Range": f"bytes=0-{n - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
+        if r.status_code != 206 or len(r.content) != n:
+            return
+        data = r.content
+    with _prefix_lock:
+        _prefix[vid] = (time.time(), data)
+        _prefix.move_to_end(vid)
+        while len(_prefix) > WARM_PREFIX_MAX:
+            _prefix.popitem(last=False)
+    logger.info(f"warm {vid}: first {n // 1024} KB cached in {time.monotonic() - t:.1f}s")
+
+def _warm_worker():
+    while True:
+        vid = _warm_q.get()
+        try:
+            if not _has_headroom():
+                continue  # busy container: real plays come first
+            t = time.monotonic()
+            got = resolve_direct(vid)
+            logger.info(f"warm {vid}: {'ready' if got else 'not direct'} in {time.monotonic() - t:.1f}s")
+            if got and WARM_PREFIX_BYTES and _prefix_get(vid) is None:
+                _warm_prefix(vid, got)
+        except Exception as e:
+            logger.warning(f"warm {vid}: {_err(e)[:120]}")
+
+def start_warm_workers():
+    if WARM_TOP_N:
+        for _ in range(WARM_WORKERS):
+            threading.Thread(target=_warm_worker, daemon=True).start()
 
 @app.route("/video/wii/")
 def video_wii():
@@ -979,6 +1145,8 @@ def _wiimc_search_or_list():
 
     # Only well-formed video IDs reach playback and thumbnail URLs.
     results = [r for r in results if isinstance(r.get("videoId"), str) and VIDEO_ID_RE.fullmatch(r["videoId"])]
+    if results and WARM_TOP_N:
+        _prewarm([r["videoId"] for r in results])
 
     if not searching:
         playlist = ["#EXTM3U"]
@@ -1076,6 +1244,7 @@ if __name__ == "__main__":
     from waitress import serve
     logger.info(f"Starting RiiTube on port {PORT}...")
     start_pot_provider()
+    start_warm_workers()
     threading.Thread(target=cookie_loop, daemon=True).start()
     serve(app, host="0.0.0.0", port=PORT, threads=WAITRESS_THREADS,
           channel_timeout=CHANNEL_TIMEOUT, connection_limit=WAITRESS_THREADS + 100)
