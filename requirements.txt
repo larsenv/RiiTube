@@ -3,6 +3,7 @@ requests
 python-dotenv
 sentry-sdk[flask]
 yt-dlp
+yt-dlp-ejs
 curl_cffi<0.15
 playwright
 waitress
