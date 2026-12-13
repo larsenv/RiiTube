@@ -696,7 +696,8 @@ def _resolve_direct_fetch(vid):
             proxy = get_proxy(force_refresh=attempt > 0)
             opts = {"quiet": True, "no_warnings": True, "format": DIRECT_FORMAT, "skip_download": True,
                     "nocheckcertificate": True, "socket_timeout": 15,
-                    "extractor_args": {"youtube": {"player_client": ["mweb", "web_embedded", "android"]},
+                    "extractor_args": {"youtube": {"player_client": ["mweb", "web_embedded", "android"],
+                                                   "skip": ["hls", "dash", "translated_subs"]},
                                        "youtubepot-bgutilhttp": {"base_url": [POT_PROVIDER_URL]}}}
             if proxy: opts["proxy"] = proxy
             if attempt and os.path.exists(COOKIE_FILE): opts["cookiefile"] = COOKIE_FILE
@@ -711,7 +712,8 @@ def _resolve_direct_fetch(vid):
                     continue
                 url, headers = info["url"], dict(info.get("http_headers") or {})
                 # the first 64 KB give the total size (Content-Range) and the moov box
-                with requests.get(url, headers={**headers, "Range": "bytes=0-65535"}, proxies=_proxies(proxy), timeout=30) as r:
+                probe = max(65536, WARM_PREFIX_BYTES)  # also the video's cached first bytes, see _prefix_put
+                with requests.get(url, headers={**headers, "Range": f"bytes=0-{probe - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
                     cr = r.headers.get("Content-Range", "")
                     if r.status_code != 206 or "/" not in cr:
                         logger.info(f"direct {vid} (attempt {attempt+1}/2): no byte ranges (HTTP {r.status_code})")
@@ -720,6 +722,8 @@ def _resolve_direct_fetch(vid):
                         logger.info(f"direct {vid}: index too big, streaming with remux")
                         break  # big index: stream_video remuxes it to fragmented MP4
                     result = (url, headers, int(cr.rsplit("/", 1)[1]), proxy)
+                    if WARM_PREFIX_BYTES and len(r.content) == min(WARM_PREFIX_BYTES, result[2]):
+                        _prefix_put(vid, r.content)
                     break
             except Exception as e:
                 logger.warning(f"direct {vid} (attempt {attempt+1}/2): {_err(e)[:150]}")
@@ -851,7 +855,7 @@ def serve_direct(vid):
     return Response(stream_with_context(body()), status=status, headers=out)
 
 # --- Pre-warm: resolve the top search results in the background so a click is a cache hit ---
-WARM_TOP_N = max(0, int(os.getenv("WARM_TOP_N", 3)))       # 0 turns pre-warming off
+WARM_TOP_N = max(0, int(os.getenv("WARM_TOP_N", 5)))       # 0 turns pre-warming off
 WARM_WORKERS = max(1, int(os.getenv("WARM_WORKERS", 2)))
 _warm_q = queue.Queue(maxsize=12)
 _warm_seen, _warm_lock = {}, threading.Lock()
@@ -890,6 +894,13 @@ def _prefix_get(vid):
         _prefix.pop(vid, None)
     return None
 
+def _prefix_put(vid, data):
+    with _prefix_lock:
+        _prefix[vid] = (time.time(), data)
+        _prefix.move_to_end(vid)
+        while len(_prefix) > WARM_PREFIX_MAX:
+            _prefix.popitem(last=False)
+
 def _warm_prefix(vid, got):
     url, headers, size, proxy = got
     n = min(WARM_PREFIX_BYTES, size)
@@ -898,11 +909,7 @@ def _warm_prefix(vid, got):
         if r.status_code != 206 or len(r.content) != n:
             return
         data = r.content
-    with _prefix_lock:
-        _prefix[vid] = (time.time(), data)
-        _prefix.move_to_end(vid)
-        while len(_prefix) > WARM_PREFIX_MAX:
-            _prefix.popitem(last=False)
+    _prefix_put(vid, data)
     logger.info(f"warm {vid}: first {n // 1024} KB cached in {time.monotonic() - t:.1f}s")
 
 def _warm_worker():
