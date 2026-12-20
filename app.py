@@ -29,7 +29,16 @@ COOKIE_FILE_DAILYMOTION = os.getenv("COOKIE_FILE_DAILYMOTION", "cookiedailymotio
 COOKIE_FILE_VIMEO = os.getenv("COOKIE_FILE_VIMEO", "cookievimeo.txt")
 POT_PROVIDER_URL = os.getenv("POT_PROVIDER_URL", "http://127.0.0.1:4416").rstrip("/")  # base address of the bgutil HTTP server, not a token endpoint
 SEARCH_PAGE_SIZE = 20
+MAX_PAGE = max(1, int(os.getenv("MAX_PAGE", 50)))
 VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+ALT_SITE_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+DM_ID_RE = re.compile(r"[A-Za-z0-9]+")
+CHANNEL_ID_RE = re.compile(r"UC[A-Za-z0-9_-]{22}")
+LANG_RE = re.compile(r"[A-Za-z-]*")
+PROXY_CREDS_RE = re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@")
+VTT_CUE_RE = re.compile(r"(\d+:)?(\d\d):(\d\d)\.(\d{3})\s+-->\s+(\d+:)?(\d\d):(\d\d)\.(\d{3})")
+VTT_TAG_RE = re.compile(r"<[^>]*>")
+CHANNEL_TAB_SUFFIX_RE = re.compile(r"/(?:videos|featured|streams|shorts|playlists|community)$")
 PORT = int(os.getenv("PORT", 5001))
 YOUTUBE_MAX_CONCURRENT = max(1, int(os.getenv("YOUTUBE_MAX_CONCURRENT", 4)))
 # Above the guaranteed YOUTUBE_MAX_CONCURRENT, extra start-ups are admitted up to the ceiling
@@ -69,11 +78,35 @@ _cached_proxy_host = None
 _cached_proxy_time = 0
 _proxy_lock = threading.Lock()
 _headroom_cache = (0.0, False)
+_headroom_warned = False
 _headroom_lock = threading.Lock()
+_tls = threading.local()
+
+def _http_session():
+    """Thread-local requests.Session for HTTP keep-alive / proxy tunnel reuse."""
+    sess = getattr(_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _tls.session = sess
+    return sess
+
+def _redact_proxy(text):
+    """Mask embedded credentials in proxy URLs before logging."""
+    return PROXY_CREDS_RE.sub(r"\1***@", str(text))
+
+def _single_line(value):
+    return " ".join(str(value).splitlines())
+
+def _parse_page(raw):
+    try:
+        return min(MAX_PAGE, max(1, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
 def _has_headroom():
     """True when this container's cgroup has spare CPU and memory. Cached for 2s.
     Any read failure means no headroom, so the limit falls back to the guaranteed floor."""
-    global _headroom_cache
+    global _headroom_cache, _headroom_warned
     now = time.monotonic()
     with _headroom_lock:
         cached_at, cached_ok = _headroom_cache
@@ -97,7 +130,9 @@ def _has_headroom():
         mem_ok = mem_max is None or (mem_max - mem_current + inactive_file) >= MEM_HEADROOM_MB * 1024 * 1024
         ok = cpu_some < CPU_PRESSURE_LIMIT and mem_ok
     except Exception as e:
-        logger.warning(f"Could not read cgroup load ({e}); using the base slot limit")
+        if not _headroom_warned:
+            _headroom_warned = True
+            logger.warning(f"Could not read cgroup load ({e}); using the base slot limit")
     with _headroom_lock:
         _headroom_cache = (now, ok)
     return ok
@@ -170,7 +205,7 @@ def get_proxy(force_refresh=False):
             server = random.choice(candidates)
             try:
                 # Fetch a healthy host. A retry explicitly excludes the host that just failed.
-                with requests.get("https://assets.windscribe.com/serverlist/firefox/1/1", headers={"User-Agent": "Mozilla/5.0"}, timeout=5) as r:
+                with _http_session().get("https://assets.windscribe.com/serverlist/firefox/1/1", headers={"User-Agent": "Mozilla/5.0"}, timeout=5) as r:
                     resp = r.json()
                 us_hosts = []
                 for loc in resp.get("data", []):
@@ -191,7 +226,7 @@ def get_proxy(force_refresh=False):
             logger.info(f"Selected Windscribe proxy host: {server} (forced={force_refresh})")
     
     # Windscribe HTTPS proxy on 443 REQUIRES https:// scheme for proper TLS handshake/SNI
-    return f"https://{urllib.parse.quote(user)}:{urllib.parse.quote(pw)}@{server}:443"
+    return f"https://{urllib.parse.quote(user, safe='')}:{urllib.parse.quote(pw, safe='')}@{server}:443"
 
 def _moov_size(head):
     """Size of the moov box if it precedes mdat in these leading bytes, else 0."""
@@ -252,18 +287,13 @@ def stream_video(url):
 
     try:
         for attempt in range(max_retries):
-            proxy = get_proxy(force_refresh=is_youtube and attempt > 0)
+            proxy = None if is_vimeo else get_proxy(force_refresh=is_youtube and attempt > 0)
             # First YouTube attempt skips yt-dlp's forced pre-roll-ad wait (13-18s). If the video
             # does require the ad, that 403s with no data and the retry uses stock yt-dlp.
             if FAST_FIRST_ATTEMPT and is_youtube and attempt == 0 and os.path.exists(FAST_YTDLP):
                 cmd = [sys.executable, FAST_YTDLP, url, "-o", "-", "--no-part"]
             else:
                 cmd = [sys.executable, "-m", "yt_dlp", url, "-o", "-", "--no-part"]
-            extractor_args = [
-                "player_client=mweb" if is_youtube and attempt == 0
-                else "player_client=mweb,web_embedded,android"
-            ]
-
             cookie_file = None
             if is_youtube:
                 # Public videos normally do not need the shared cookie session. Save it
@@ -271,23 +301,23 @@ def stream_video(url):
                 if attempt == max_retries - 1:
                     cookie_file = COOKIE_FILE
                 cmd.extend(["--impersonate", "chrome-110:windows-10"])
+                player_client = "player_client=mweb" if attempt == 0 else "player_client=mweb,web_embedded,android"
+                cmd.extend(["--extractor-args", f"youtube:{player_client}"])
+                cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"])
             elif is_vimeo:
                 cookie_file = COOKIE_FILE_VIMEO
             elif is_dailymotion:
                 cookie_file = COOKIE_FILE_DAILYMOTION
 
-            cmd.extend(["--extractor-args", f"youtube:{';'.join(extractor_args)}"])
-            cmd.extend(["--extractor-args", f"youtubepot-bgutilhttp:base_url={POT_PROVIDER_URL}"])
-
             if is_dailymotion:
                 cmd.extend(["-f", "best[width<=641]/best[height<=480]/best"])
             elif is_vimeo:
                 cmd.extend(["-f", "ba+bv[width<=641]/best[height<=480]/best"])
-                proxy = None
             else:
                 cmd.extend(["-f", "18/best[ext=mp4][height<=480]/best[width<=641]/best"])
 
-            if cookie_file and os.path.exists(cookie_file):
+            use_cookies = bool(cookie_file and os.path.exists(cookie_file))
+            if use_cookies:
                 cmd.extend(["--cookies", cookie_file])
 
             env = os.environ.copy()
@@ -306,7 +336,7 @@ def stream_video(url):
                 cmd.extend(["--match-filter", "!is_live"])
             logger.info(
                 f"Streaming {url} (Attempt {attempt+1}/{max_retries}, "
-                f"Proxy: {'Yes' if proxy else 'No'}, Cookies: {'Yes' if cookie_file else 'No'})"
+                f"Proxy: {'Yes' if proxy else 'No'}, Cookies: {'Yes' if use_cookies else 'No'})"
             )
 
             proc = subprocess.Popen(
@@ -538,12 +568,12 @@ def vtt_to_srt(vtt):
     for b in blocks:
         lines = b.strip().split('\n')
         for i, l in enumerate(lines):
-            m = re.match(r'(\d+:)?(\d\d):(\d\d)\.(\d{3})\s+-->\s+(\d+:)?(\d\d):(\d\d)\.(\d{3})', l)
+            m = VTT_CUE_RE.match(l)
             if m:
                 def ms(h, mi, se, f):
                     return ((int(h[:-1]) if h else 0) * 3600 + int(mi) * 60 + int(se)) * 1000 + int(f)
                 start, end = ms(*m.group(1, 2, 3, 4)), ms(*m.group(5, 6, 7, 8))
-                text = [html.unescape(re.sub(r'<[^>]*>', '', t)).strip() for t in lines[i + 1:]]
+                text = [html.unescape(VTT_TAG_RE.sub('', t)).strip() for t in lines[i + 1:]]
                 text = [t for t in text if t]
                 if text and end - start > 50:  # the 10 ms repeats out
                     cues.append([start, end, text])
@@ -617,19 +647,26 @@ def video_subtitles(vid, lang):
     finally:
         _youtube_download_slots.release()
     with _subs_lock:
-        if len(_subs) > 500: _subs.clear()
-        _subs[key] = (time.time(), srt)
+        now = time.time()
+        if len(_subs) > 500:
+            for k in [k for k, (ts, val) in _subs.items() if now - ts >= (DIRECT_KEEP if val else 300)]:
+                _subs.pop(k, None)
+            if len(_subs) > 500:
+                oldest = sorted(_subs.items(), key=lambda kv: kv[1][0])[:len(_subs) - 250]
+                for k, _ in oldest:
+                    _subs.pop(k, None)
+        _subs[key] = (now, srt)
     return srt
 
 @app.route("/subs/wii/")
 def subs_wii():
     vid, lang = request.args.get("q", ""), request.args.get("lang", "")[:8]
-    if not VIDEO_ID_RE.fullmatch(vid) or not re.fullmatch(r"[A-Za-z-]*", lang):
+    if not VIDEO_ID_RE.fullmatch(vid) or not LANG_RE.fullmatch(lang):
         return Response(status=400)
     try:
         srt = video_subtitles(vid, lang)
     except Exception as e:
-        logger.warning(f"subtitles {vid}: {e}")
+        logger.warning(f"subtitles {vid}: {_redact_proxy(e)}")
         srt = None
     logger.info(f"subtitles {vid} ({lang or 'any'}): {len(srt) if srt else 'none'}")
     if not srt: return Response(status=404)
@@ -713,17 +750,19 @@ def _resolve_direct_fetch(vid):
                 url, headers = info["url"], dict(info.get("http_headers") or {})
                 # the first 64 KB give the total size (Content-Range) and the moov box
                 probe = max(65536, WARM_PREFIX_BYTES)  # also the video's cached first bytes, see _prefix_put
-                with requests.get(url, headers={**headers, "Range": f"bytes=0-{probe - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
+                with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{probe - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
                     cr = r.headers.get("Content-Range", "")
-                    if r.status_code != 206 or "/" not in cr:
+                    total_str = cr.rsplit("/", 1)[1].strip() if "/" in cr else ""
+                    if r.status_code != 206 or not total_str.isdigit():
                         logger.info(f"direct {vid} (attempt {attempt+1}/2): no byte ranges (HTTP {r.status_code})")
                         continue
                     if _moov_size(r.content) > MOOV_REMUX_BYTES:
                         logger.info(f"direct {vid}: index too big, streaming with remux")
                         break  # big index: stream_video remuxes it to fragmented MP4
-                    result = (url, headers, int(cr.rsplit("/", 1)[1]), proxy)
-                    if WARM_PREFIX_BYTES and len(r.content) == min(WARM_PREFIX_BYTES, result[2]):
-                        _prefix_put(vid, r.content)
+                    total = int(total_str)
+                    result = (url, headers, total, proxy)
+                    if WARM_PREFIX_BYTES and len(r.content) >= min(WARM_PREFIX_BYTES, total):
+                        _prefix_put(vid, r.content[:WARM_PREFIX_BYTES])
                     break
             except Exception as e:
                 logger.warning(f"direct {vid} (attempt {attempt+1}/2): {_err(e)[:150]}")
@@ -760,9 +799,9 @@ def _open_upstream(vid, got, first, last):
     up = None
     for attempt in range(2):
         try:
-            up = requests.get(url, headers={**headers, "Range": f"bytes={first}-{last}"}, proxies=_proxies(proxy), stream=True, timeout=30)
+            up = _http_session().get(url, headers={**headers, "Range": f"bytes={first}-{last}"}, proxies=_proxies(proxy), stream=True, timeout=30)
         except Exception as e:
-            logger.warning(f"direct {vid}: source error {e}")
+            logger.warning(f"direct {vid}: source error {_redact_proxy(e)}")
             return None
         if up.status_code in (200, 206): break
         up.close()
@@ -804,7 +843,9 @@ def _serve_prefixed(vid, got, pre, first, last, status, out):
         try:
             for i in range(0, len(head), 65536):
                 yield head[i:i + 65536]
-            done.wait(35)
+            if not done.wait(35):
+                logger.warning(f"direct {vid}: timed out waiting for background source")
+                return
             with lock:
                 up = state["up"]
             if up is None:
@@ -825,7 +866,7 @@ def serve_direct(vid):
     try:
         got = resolve_direct(vid)
     except Exception as e:
-        logger.warning(f"direct {vid}: {e}")
+        logger.warning(f"direct {vid}: {_redact_proxy(e)}")
         return None
     if not got: return None
     url, headers, size, proxy = got
@@ -905,7 +946,7 @@ def _warm_prefix(vid, got):
     url, headers, size, proxy = got
     n = min(WARM_PREFIX_BYTES, size)
     t = time.monotonic()
-    with requests.get(url, headers={**headers, "Range": f"bytes=0-{n - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
+    with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{n - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
         if r.status_code != 206 or len(r.content) != n:
             return
         data = r.content
@@ -942,7 +983,7 @@ def video_wii():
             return resp
         url = f"https://www.youtube.com/watch?v={q}"
     elif site in ("vimeo", "dailymotion"):
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", q):
+        if not ALT_SITE_ID_RE.fullmatch(q):
             return Response(status=400)
         url = f"https://player.vimeo.com/video/{q}" if site == "vimeo" else f"https://www.dailymotion.com/video/{q}"
     else:
@@ -950,11 +991,12 @@ def video_wii():
     return Response(stream_with_context(stream_video(url)), mimetype="application/octet-stream")
 
 def _err(e):
-    """First line of an exception message; some exceptions have an empty one."""
-    return (str(e).splitlines() or [type(e).__name__])[0]
+    """First line of an exception message with proxy credentials masked."""
+    msg = (str(e).splitlines() or [type(e).__name__])[0]
+    return _redact_proxy(msg)
 
 def _plx_entry(kind, name, url, thumb=None, duration=None):
-    lines = ["", f"type={kind}", "name=" + " ".join(str(name).splitlines()), f"URL={url}"]
+    lines = ["", f"type={kind}", "name=" + _single_line(name), f"URL={url}"]
     if thumb:
         lines.append(f"thumb={thumb}")
     if duration:
@@ -965,7 +1007,7 @@ def _plx_entry(kind, name, url, thumb=None, duration=None):
 
 # --- YouTube channels (contributed by a user, adapted to RiiTube's yt-dlp setup) ---
 CHANNELS_IN_SEARCH = 2
-_channel_cache = {}
+_channel_cache = collections.OrderedDict()
 _channel_lock = threading.Lock()
 
 def _flat(url, items):
@@ -986,21 +1028,29 @@ def find_channel(name):
     """Channel page URL for what the user typed (@handle, UC id, URL or a name); None if not found."""
     name = name.strip()
     if not name: return None
-    if re.match(r"https?://(www\.)?youtube\.com/", name): return name.rstrip("/")
+    if name.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(name)
+        if parsed.scheme in ("http", "https") and parsed.netloc in ("youtube.com", "www.youtube.com"):
+            path = CHANNEL_TAB_SUFFIX_RE.sub("", parsed.path.rstrip("/"))
+            if path:
+                return f"https://www.youtube.com{path}"
+        return None
     if name.startswith("@"): return "https://www.youtube.com/" + urllib.parse.quote(name)
-    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", name): return "https://www.youtube.com/channel/" + name
+    if CHANNEL_ID_RE.fullmatch(name): return "https://www.youtube.com/channel/" + name
     key = name.lower()
     with _channel_lock:
         if key in _channel_cache:
+            _channel_cache.move_to_end(key)
             return _channel_cache[key]
     entries = list((_channel_search(name, "1") or {}).get("entries") or [])
     resolved = entries[0].get("url") if entries else None
     if not resolved:
         return None  # not cached: an empty answer may be a YouTube hiccup
     with _channel_lock:
-        if len(_channel_cache) > 500:
-            _channel_cache.clear()
         _channel_cache[key] = resolved
+        _channel_cache.move_to_end(key)
+        while len(_channel_cache) > 500:
+            _channel_cache.popitem(last=False)
     return resolved
 
 def search_channels(query, n):
@@ -1024,7 +1074,7 @@ def channel_page(name, page):
         info = _flat(channel + "/videos", "%d-%d" % (first, first + SEARCH_PAGE_SIZE)) or {}
         title = info.get("channel") or info.get("uploader") or name
         videos = [e for e in info.get("entries") or [] if isinstance(e.get("id"), str) and VIDEO_ID_RE.fullmatch(e["id"])]
-    playlist = ["version=1", f"title={title} - page {page}" if channel else f"title=Channel not found: {name}"]
+    playlist = ["version=1", f"title={_single_line(title)} - page {page}" if channel else f"title=Channel not found: {_single_line(name)}"]
     if page > 1:
         playlist += _plx_entry("playlist", f"Previous page ({page - 1})", url(page - 1))
     for e in videos[:SEARCH_PAGE_SIZE]:
@@ -1040,15 +1090,12 @@ def channel_page(name, page):
 def wiimc_dailymotion():
     """Dailymotion search as PLX, from its public API (no key needed)."""
     q = request.args.get("q", "").strip()
-    try:
-        page = max(1, int(request.args.get("page", "1")))
-    except ValueError:
-        page = 1
+    page = _parse_page(request.args.get("page", "1"))
     def url(p): return f"{request.host_url}wiimc/dailymotion/?" + urllib.parse.urlencode({"q": q, "page": p})
     playlist = ["version=1", f"title=Dailymotion search - page {page}"]
     if q:
         try:
-            with requests.get("https://api.dailymotion.com/videos", timeout=15, params={
+            with _http_session().get("https://api.dailymotion.com/videos", timeout=15, params={
                 "search": q, "page": page, "limit": SEARCH_PAGE_SIZE, "fields": "id,title,duration,thumbnail_240_url"}) as r:
                 r.raise_for_status()
                 data = r.json()
@@ -1060,7 +1107,7 @@ def wiimc_dailymotion():
         if page > 1:
             playlist += _plx_entry("playlist", f"Previous page ({page - 1})", url(page - 1))
         for v in data.get("list") or []:
-            if isinstance(v.get("id"), str) and re.fullmatch(r"[A-Za-z0-9]+", v["id"]):
+            if isinstance(v.get("id"), str) and DM_ID_RE.fullmatch(v["id"]):
                 d = v.get("duration")
                 playlist += _plx_entry("video", v.get("title") or v["id"], f"{request.host_url}video/wii/?q={v['id']}&site=dailymotion",
                                        (v.get("thumbnail_240_url") or "").replace("https://", "http://") or None,
@@ -1073,33 +1120,27 @@ def wiimc_dailymotion():
 @app.route("/wiimc/")
 def wiimc_youtube():
     if "channel" in request.args:
-        try:
-            page = max(1, int(request.args.get("page", "1")))
-        except ValueError:
-            page = 1
+        page = _parse_page(request.args.get("page", "1"))
         try:
             return channel_page(request.args["channel"], page)
         except Exception as e:
-            logger.warning(f"channel {request.args['channel']!r}: {e}")
-            return Response("version=1\ntitle=Error: %s\n\ntype=search\nname=New search\nURL=%swiimc/?channel=\n" % (
-                _err(e)[:80], request.host_url), mimetype="text/plain", content_type="text/plain;charset=UTF-8")
+            logger.warning(f"channel {request.args['channel']!r}: {_redact_proxy(e)}")
+            return Response("version=1\ntitle=Error: Channel lookup failed\n\ntype=search\nname=New search\nURL=%swiimc/?channel=\n" % request.host_url,
+                            mimetype="text/plain", content_type="text/plain;charset=UTF-8")
     return _wiimc_search_or_list()
 
 def _wiimc_search_or_list():
     q = request.args.get("q")
     searching = q is not None
     trending = "trending" in request.args
-    try:
-        page = max(1, int(request.args.get("page", "1")))
-    except ValueError:
-        page = 1
+    page = _parse_page(request.args.get("page", "1"))
     results = []
     fetch_failed = False
     channels, ch_thread = [], None
     if q and page == 1:
         def _get_channels():
             try: channels.extend(search_channels(q, CHANNELS_IN_SEARCH))
-            except Exception as e: logger.warning(f"channels for {q!r}: {e}")
+            except Exception as e: logger.warning(f"channels for {q!r}: {_redact_proxy(e)}")
         ch_thread = threading.Thread(target=_get_channels, daemon=True)
         ch_thread.start()
 
@@ -1137,15 +1178,15 @@ def _wiimc_search_or_list():
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 res = ydl.extract_info(search_query, download=False)
                 
-            if res and 'entries' in res:
+            if res and res.get('entries'):
                 for item in res['entries'][:25]:
                     if item: results.append({'videoId': item.get('id'), 'title': item.get('title', 'Unknown Video'), 'duration': int(item['duration']) if isinstance(item.get('duration'), (int, float)) else None})
             break
         except Exception as e:
-            logger.warning(f"yt-dlp search error (attempt {attempt+1}/{max_retries}): {e}")
+            logger.warning(f"yt-dlp search error (attempt {attempt+1}/{max_retries}): {_redact_proxy(e)}")
             if attempt == max_retries - 1:
                 if not searching:
-                    return Response(f"Search error: {str(e)}", status=500)
+                    return Response("Search error", status=500)
                 fetch_failed = True
                 break
             time.sleep(0.5)
@@ -1168,8 +1209,8 @@ def _wiimc_search_or_list():
     # YouTube gives no total page count: a nonempty page offers the next one.
     playlist = ["version=1", f"title=YouTube search - page {page}"]
     if ch_thread:
-        ch_thread.join()
-        for name, cid in channels:
+        ch_thread.join(timeout=10)
+        for name, cid in list(channels):
             playlist += _plx_entry("playlist", f"Channel: {name}", f"{request.host_url}wiimc/?channel={cid}")
     if page > 1:
         playlist += _plx_entry("playlist", f"Previous page ({page - 1})", search_url(page - 1))
@@ -1190,15 +1231,25 @@ def _wiimc_search_or_list():
 def start_pot_provider():
     pot_dir = os.getenv("POT_PROVIDER_DIR", "/root/projects/bgutil-ytdlp-pot-provider/server")
     pot_main = os.path.join(pot_dir, "src", "main.ts")
+    pot_port = str(urllib.parse.urlsplit(POT_PROVIDER_URL).port or 4416)
     if os.path.exists("/usr/local/bin/deno") and os.path.exists(pot_main):
-        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", pot_main, "--port", "4416"], cwd=pot_dir, stdout=subprocess.DEVNULL)
+        subprocess.Popen(["/usr/local/bin/deno", "run", "-A", pot_main, "--port", pot_port], cwd=pot_dir, stdout=subprocess.DEVNULL)
 
 async def refresh_cookies_async():
     from playwright.async_api import async_playwright
+    def _clean_cookie_field(v):
+        return str(v).replace("\r", "").replace("\n", "").replace("\t", "")
     async with async_playwright() as p:
         proxy_url = get_proxy()
         launch_args = {"headless": True}
-        if proxy_url: launch_args["proxy"] = {"server": proxy_url}
+        if proxy_url:
+            parsed = urllib.parse.urlsplit(proxy_url)
+            proxy_cfg = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+            if parsed.username is not None:
+                proxy_cfg["username"] = urllib.parse.unquote(parsed.username)
+            if parsed.password is not None:
+                proxy_cfg["password"] = urllib.parse.unquote(parsed.password)
+            launch_args["proxy"] = proxy_cfg
         browser = await p.chromium.launch(**launch_args)
         async def refresh(url, f):
             ctx = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -1213,16 +1264,17 @@ async def refresh_cookies_async():
                     os.makedirs(cookie_dir, exist_ok=True)
                 tmp_f = f"{f}.tmp"
                 try:
-                    with open(tmp_f, "w") as f_obj:
+                    fd = os.open(tmp_f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as f_obj:
                         f_obj.write("# Netscape HTTP Cookie File\n")
                         for c in cookies:
                             exp = int(c.get("expires", time.time() + 31536000))
-                            domain = c.get("domain", "")
+                            domain = _clean_cookie_field(c.get("domain", ""))
                             is_domain = "TRUE" if domain.startswith(".") else "FALSE"
-                            path = c.get("path", "")
+                            path = _clean_cookie_field(c.get("path", ""))
                             secure = "TRUE" if c.get("secure", False) else "FALSE"
-                            name = c.get("name", "")
-                            value = c.get("value", "")
+                            name = _clean_cookie_field(c.get("name", ""))
+                            value = _clean_cookie_field(c.get("value", ""))
                             f_obj.write(f"{domain}\t{is_domain}\t{path}\t{secure}\t{exp}\t{name}\t{value}\n")
                     os.replace(tmp_f, f)
                 except Exception:
@@ -1233,7 +1285,7 @@ async def refresh_cookies_async():
                         pass
                     raise
                 logger.info(f"Successfully refreshed cookies for {url}")
-            except Exception as e: logger.warning(f"Cookie refresh failed for {url}: {e}")
+            except Exception as e: logger.warning(f"Cookie refresh failed for {url}: {_redact_proxy(e)}")
             finally: await ctx.close()
         try:
             await refresh("https://www.youtube.com", COOKIE_FILE)
@@ -1244,7 +1296,7 @@ def cookie_loop():
     time.sleep(10)
     while True:
         try: asyncio.run(refresh_cookies_async())
-        except Exception as e: logger.warning(f"Cookie loop error: {e}")
+        except Exception as e: logger.warning(f"Cookie loop error: {_redact_proxy(e)}")
         time.sleep(43200)
 
 if __name__ == "__main__":
