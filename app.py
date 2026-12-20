@@ -38,6 +38,7 @@ LANG_RE = re.compile(r"[A-Za-z-]*")
 PROXY_CREDS_RE = re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@")
 VTT_CUE_RE = re.compile(r"(\d+:)?(\d\d):(\d\d)\.(\d{3})\s+-->\s+(\d+:)?(\d\d):(\d\d)\.(\d{3})")
 VTT_TAG_RE = re.compile(r"<[^>]*>")
+VTT_BLOCK_RE = re.compile(r"\n\n+")
 CHANNEL_TAB_SUFFIX_RE = re.compile(r"/(?:videos|featured|streams|shorts|playlists|community)$")
 PORT = int(os.getenv("PORT", 5001))
 YOUTUBE_MAX_CONCURRENT = max(1, int(os.getenv("YOUTUBE_MAX_CONCURRENT", 4)))
@@ -564,7 +565,7 @@ def vtt_to_srt(vtt):
     once, from when it starts until the next one."""
     cues = []
     # blocks end at an empty line; YouTube's lines of a single space are text
-    blocks = re.split(r'\n\n+', vtt.replace('\r', ''))
+    blocks = VTT_BLOCK_RE.split(vtt.replace('\r', ''))
     for b in blocks:
         lines = b.strip().split('\n')
         for i, l in enumerate(lines):
@@ -769,11 +770,15 @@ def _resolve_direct_fetch(vid):
     finally:
         _youtube_download_slots.release()
     with _direct_lock:
+        now = time.time()
         if len(_direct) > 500:
-            now = time.time()
-            for k in [k for k, v in _direct.items() if now - v[0] >= DIRECT_KEEP]:
+            for k in [k for k, v in _direct.items() if now - v[0] >= (DIRECT_KEEP if v[1] else DIRECT_FAIL_KEEP)]:
                 _direct.pop(k, None)
-        _direct[vid] = (time.time(),) + result if result else (time.time(), None)
+            if len(_direct) > 500:
+                oldest = sorted(_direct.items(), key=lambda kv: kv[1][0])[:len(_direct) - 250]
+                for k, _ in oldest:
+                    _direct.pop(k, None)
+        _direct[vid] = (now,) + result if result else (now, None)
     return result
 
 def parse_range(value, size):
