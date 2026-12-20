@@ -75,7 +75,7 @@ if os.getenv("SENTRY_DSN"):
 
 # --- Proxy ---
 _cached_proxy_host = None
-_cached_proxy_time = 0
+_cached_proxy_time = 0.0
 _proxy_lock = threading.Lock()
 _headroom_cache = (0.0, False)
 _headroom_warned = False
@@ -194,7 +194,7 @@ def get_proxy(force_refresh=False):
         "us-central-117.totallyacdn.com"
     ]
     with _proxy_lock:
-        now = time.time()
+        now = time.monotonic()
         previous_server = _cached_proxy_host
         server = os.getenv("WINDSCRIBE_SERVER")
 
@@ -365,7 +365,7 @@ def stream_video(url):
                             if text:
                                 if "does not pass filter" in text:
                                     filtered_out.set()
-                                logger.info(f"[{name}] {text}")
+                                logger.info(f"[{name}] {_redact_proxy(text)}")
                     finally:
                         try:
                             p.stderr.close()
@@ -638,7 +638,7 @@ def video_subtitles(vid, lang):
                         logger.info(f"subtitles {vid}: no track (manual {list(info.get('subtitles') or [])[:3]}, automatic {len(info.get('automatic_captions') or {})})")
                         break  # reached YouTube: no subtitles is a real answer
                     with ydl.urlopen(track) as resp:  # yt-dlp's own downloader: proxy, cookies, impersonation
-                        vtt = resp.read()
+                        vtt = resp.read(5 * 1024 * 1024)
                 srt = vtt_to_srt(vtt.decode("utf-8", "replace")) or None
                 logger.info(f"subtitles {vid}: {len(vtt)} bytes of VTT, {len(srt or '')} of SRT (attempt {attempt+1})")
                 if srt: break  # an empty answer is retried once with the other client and the cookies
@@ -793,13 +793,14 @@ def parse_range(value, size):
     except ValueError:
         return None
 
-def _open_upstream(vid, got, first, last):
+def _open_upstream(vid, got, first, last, session=None):
     """An open (streaming) googlevideo response for bytes first-last, or None."""
     url, headers, size, proxy = got
+    getter = session or _http_session()
     up = None
     for attempt in range(2):
         try:
-            up = _http_session().get(url, headers={**headers, "Range": f"bytes={first}-{last}"}, proxies=_proxies(proxy), stream=True, timeout=30)
+            up = getter.get(url, headers={**headers, "Range": f"bytes={first}-{last}"}, proxies=_proxies(proxy), stream=True, timeout=30)
         except Exception as e:
             logger.warning(f"direct {vid}: source error {_redact_proxy(e)}")
             return None
@@ -829,7 +830,7 @@ def _serve_prefixed(vid, got, pre, first, last, status, out):
     def opener():
         up = None
         try:
-            up = _open_upstream(vid, got, len(pre), last)
+            up = _open_upstream(vid, got, len(pre), last, session=requests)
         except Exception as e:
             logger.warning(f"direct {vid}: background source error {_err(e)}")
         with lock:
@@ -1081,7 +1082,7 @@ def channel_page(name, page):
         d = e.get("duration")
         playlist += _plx_entry("video", e.get("title") or e["id"], f"{request.host_url}video/wii/?q={e['id']}",
                                f"http://i.ytimg.com/vi/{e['id']}/mqdefault.jpg", int(d) if isinstance(d, (int, float)) else None)
-    if len(videos) > SEARCH_PAGE_SIZE:
+    if len(videos) > SEARCH_PAGE_SIZE and page < MAX_PAGE:
         playlist += _plx_entry("playlist", f"Next page ({page + 1})", url(page + 1))
     playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/?channel=")
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
@@ -1112,7 +1113,7 @@ def wiimc_dailymotion():
                 playlist += _plx_entry("video", v.get("title") or v["id"], f"{request.host_url}video/wii/?q={v['id']}&site=dailymotion",
                                        (v.get("thumbnail_240_url") or "").replace("https://", "http://") or None,
                                        int(d) if isinstance(d, (int, float)) else None)
-        if data.get("has_more"):
+        if data.get("has_more") and page < MAX_PAGE:
             playlist += _plx_entry("playlist", f"Next page ({page + 1})", url(page + 1))
     playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/dailymotion/?q=")
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
@@ -1221,7 +1222,7 @@ def _wiimc_search_or_list():
                                f"http://i.ytimg.com/vi/{video_id}/mqdefault.jpg", entry.get("duration"))
     if fetch_failed:
         playlist += _plx_entry("playlist", "Search failed - select to retry", search_url(page))
-    elif results:
+    elif results and page < MAX_PAGE:
         playlist += _plx_entry("playlist", f"Next page ({page + 1})", search_url(page + 1))
     elif page > 1:
         playlist += _plx_entry("playlist", "No more results - back to first page", search_url(1))
@@ -1229,9 +1230,12 @@ def _wiimc_search_or_list():
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
 
 def start_pot_provider():
+    parsed = urllib.parse.urlsplit(POT_PROVIDER_URL)
+    if parsed.hostname not in ("127.0.0.1", "localhost", "::1", None):
+        return
     pot_dir = os.getenv("POT_PROVIDER_DIR", "/root/projects/bgutil-ytdlp-pot-provider/server")
     pot_main = os.path.join(pot_dir, "src", "main.ts")
-    pot_port = str(urllib.parse.urlsplit(POT_PROVIDER_URL).port or 4416)
+    pot_port = str(parsed.port or 4416)
     if os.path.exists("/usr/local/bin/deno") and os.path.exists(pot_main):
         subprocess.Popen(["/usr/local/bin/deno", "run", "-A", pot_main, "--port", pot_port], cwd=pot_dir, stdout=subprocess.DEVNULL)
 
@@ -1244,7 +1248,10 @@ async def refresh_cookies_async():
         launch_args = {"headless": True}
         if proxy_url:
             parsed = urllib.parse.urlsplit(proxy_url)
-            proxy_cfg = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+            server = f"{parsed.scheme}://{parsed.hostname}"
+            if parsed.port:
+                server += f":{parsed.port}"
+            proxy_cfg = {"server": server}
             if parsed.username is not None:
                 proxy_cfg["username"] = urllib.parse.unquote(parsed.username)
             if parsed.password is not None:
