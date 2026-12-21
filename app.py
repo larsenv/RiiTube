@@ -1004,7 +1004,7 @@ def _err(e):
 def _plx_entry(kind, name, url, thumb=None, duration=None):
     lines = ["", f"type={kind}", "name=" + _single_line(name), f"URL={url}"]
     if thumb:
-        lines.append(f"thumb={thumb}")
+        lines.append(f"thumb={_single_line(thumb)}")
     if duration:
         lines.append(f"duration={duration}")
     if kind == "video" and "q=" in url and "site=" not in url:  # subtitles are YouTube-only
@@ -1041,7 +1041,7 @@ def find_channel(name):
             if path:
                 return f"https://www.youtube.com{path}"
         return None
-    if name.startswith("@"): return "https://www.youtube.com/" + urllib.parse.quote(name)
+    if name.startswith("@"): return "https://www.youtube.com/" + urllib.parse.quote(name, safe="@")
     if CHANNEL_ID_RE.fullmatch(name): return "https://www.youtube.com/channel/" + name
     key = name.lower()
     with _channel_lock:
@@ -1064,7 +1064,7 @@ def search_channels(query, n):
     found = []
     for e in (_channel_search(query, "1-%d" % n) or {}).get("entries") or []:
         cid, title = e.get("channel_id") or e.get("id"), e.get("title") or e.get("channel")
-        if title and isinstance(cid, str) and cid.startswith("UC"):
+        if title and isinstance(cid, str) and CHANNEL_ID_RE.fullmatch(cid):
             found.append((title, cid))
     return found[:n]
 
@@ -1280,7 +1280,8 @@ async def refresh_cookies_async():
                     with os.fdopen(fd, "w") as f_obj:
                         f_obj.write("# Netscape HTTP Cookie File\n")
                         for c in cookies:
-                            exp = int(c.get("expires", time.time() + 31536000))
+                            raw_exp = c.get("expires")
+                            exp = int(raw_exp) if isinstance(raw_exp, (int, float)) and raw_exp > 0 else 0
                             domain = _clean_cookie_field(c.get("domain", ""))
                             is_domain = "TRUE" if domain.startswith(".") else "FALSE"
                             path = _clean_cookie_field(c.get("path", ""))
