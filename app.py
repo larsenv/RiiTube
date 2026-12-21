@@ -813,7 +813,9 @@ def _open_upstream(vid, got, first, last, session=None):
         up.close()
         if up.status_code == 403 and attempt == 0:  # the address expired: ask again
             got = resolve_direct(vid, again=True)
-            if not got: return None
+            # A different size is a different file: its bytes cannot continue a response
+            # (or a cached prefix) whose length was announced from the old one.
+            if not got or got[2] != size: return None
             url, headers, size, proxy = got
             continue
         logger.warning(f"direct {vid}: source answered {up.status_code}")
