@@ -751,7 +751,8 @@ def _resolve_direct_fetch(vid):
                 url, headers = info["url"], dict(info.get("http_headers") or {})
                 # the first 64 KB give the total size (Content-Range) and the moov box
                 probe = max(65536, WARM_PREFIX_BYTES)  # also the video's cached first bytes, see _prefix_put
-                with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{probe - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
+                with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{probe - 1}"}, proxies=_proxies(proxy),
+                                         stream=True, timeout=30) as r:  # streamed: a 200 would be the whole video
                     cr = r.headers.get("Content-Range", "")
                     total_str = cr.rsplit("/", 1)[1].strip() if "/" in cr else ""
                     if r.status_code != 206 or not total_str.isdigit():
@@ -927,6 +928,8 @@ def _prewarm(ids):
         try:
             _warm_q.put_nowait(vid)
         except queue.Full:
+            with _warm_lock:
+                _warm_seen.pop(vid, None)  # never queued: the next search may try it again
             return
 
 WARM_PREFIX_BYTES = max(0, int(os.getenv("WARM_PREFIX_BYTES", 1024 * 1024)))  # first bytes kept per warmed video; 0 = off
@@ -954,7 +957,8 @@ def _warm_prefix(vid, got):
     url, headers, size, proxy = got
     n = min(WARM_PREFIX_BYTES, size)
     t = time.monotonic()
-    with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{n - 1}"}, proxies=_proxies(proxy), timeout=30) as r:
+    with _http_session().get(url, headers={**headers, "Range": f"bytes=0-{n - 1}"}, proxies=_proxies(proxy),
+                             stream=True, timeout=30) as r:
         if r.status_code != 206 or len(r.content) != n:
             return
         data = r.content
@@ -1050,7 +1054,7 @@ def find_channel(name):
         if key in _channel_cache:
             _channel_cache.move_to_end(key)
             return _channel_cache[key]
-    entries = list((_channel_search(name, "1") or {}).get("entries") or [])
+    entries = [e for e in (_channel_search(name, "1") or {}).get("entries") or [] if e]
     resolved = entries[0].get("url") if entries else None
     if not resolved:
         return None  # not cached: an empty answer may be a YouTube hiccup
@@ -1065,6 +1069,7 @@ def search_channels(query, n):
     """First n channels YouTube finds for the words: [(name, channel id)]."""
     found = []
     for e in (_channel_search(query, "1-%d" % n) or {}).get("entries") or []:
+        if not e: continue
         cid, title = e.get("channel_id") or e.get("id"), e.get("title") or e.get("channel")
         if title and isinstance(cid, str) and CHANNEL_ID_RE.fullmatch(cid):
             found.append((title, cid))
@@ -1075,21 +1080,23 @@ def channel_page(name, page):
     q = urllib.parse.quote_plus(name)
     def url(p): return f"{request.host_url}wiimc/?channel={q}&page={p}"
     channel = find_channel(name)
-    videos, title = [], name
+    videos, title, more = [], name, False
     if channel:
         first = (page - 1) * SEARCH_PAGE_SIZE + 1
         # one extra entry tells whether a next page exists
         info = _flat(channel + "/videos", "%d-%d" % (first, first + SEARCH_PAGE_SIZE)) or {}
         title = info.get("channel") or info.get("uploader") or name
-        videos = [e for e in info.get("entries") or [] if isinstance(e.get("id"), str) and VIDEO_ID_RE.fullmatch(e["id"])]
+        entries = list(info.get("entries") or [])
+        more = len(entries) > SEARCH_PAGE_SIZE
+        videos = [e for e in entries[:SEARCH_PAGE_SIZE] if e and isinstance(e.get("id"), str) and VIDEO_ID_RE.fullmatch(e["id"])]
     playlist = ["version=1", f"title={_single_line(title)} - page {page}" if channel else f"title=Channel not found: {_single_line(name)}"]
     if page > 1:
         playlist += _plx_entry("playlist", f"Previous page ({page - 1})", url(page - 1))
-    for e in videos[:SEARCH_PAGE_SIZE]:
+    for e in videos:
         d = e.get("duration")
         playlist += _plx_entry("video", e.get("title") or e["id"], f"{request.host_url}video/wii/?q={e['id']}",
                                f"http://i.ytimg.com/vi/{e['id']}/mqdefault.jpg", int(d) if isinstance(d, (int, float)) else None)
-    if len(videos) > SEARCH_PAGE_SIZE and page < MAX_PAGE:
+    if more and page < MAX_PAGE:
         playlist += _plx_entry("playlist", f"Next page ({page + 1})", url(page + 1))
     playlist += _plx_entry("search", "New search", f"{request.host_url}wiimc/?channel=")
     return Response("\n".join(playlist) + "\n", mimetype="text/plain", content_type="text/plain;charset=UTF-8")
@@ -1168,7 +1175,7 @@ def _wiimc_search_or_list():
 
     max_retries = 3
     for attempt in range(max_retries):
-        proxy = get_proxy()
+        proxy = get_proxy(force_refresh=attempt > 0)  # a retry must not reuse the host that just failed
         try:
             ydl_opts = {
                 'quiet': True, 'extract_flat': True, 'playlist_items': items,
