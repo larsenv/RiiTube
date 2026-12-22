@@ -1253,6 +1253,36 @@ def start_pot_provider():
     if os.path.exists("/usr/local/bin/deno") and os.path.exists(pot_main):
         subprocess.Popen(["/usr/local/bin/deno", "run", "-A", pot_main, "--port", pot_port], cwd=pot_dir, stdout=subprocess.DEVNULL)
 
+def _saved_cookies(path):
+    """Unexpired cookies from a Netscape cookie file, in the form Playwright's add_cookies takes.
+    A refresh starts from these, so the signed-in session survives it."""
+    out = []
+    now = time.time()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.rstrip("\r\n")
+                http_only = line.startswith("#HttpOnly_")  # yt-dlp marks HttpOnly cookies this way
+                if line.startswith("#") and not http_only:
+                    continue
+                parts = line.split("\t")
+                if len(parts) != 7 or not parts[5]:
+                    continue
+                exp = int(parts[4]) if parts[4].lstrip("-").isdigit() else 0
+                if 0 < exp < now:
+                    continue
+                cookie = {
+                    "name": parts[5], "value": parts[6],
+                    "domain": parts[0][len("#HttpOnly_"):] if http_only else parts[0],
+                    "path": parts[2] or "/", "secure": parts[3] == "TRUE", "httpOnly": http_only,
+                }
+                if exp > 0:
+                    cookie["expires"] = exp
+                out.append(cookie)
+    except OSError:
+        pass
+    return out
+
 async def refresh_cookies_async():
     from playwright.async_api import async_playwright
     def _clean_cookie_field(v):
@@ -1274,6 +1304,15 @@ async def refresh_cookies_async():
         browser = await p.chromium.launch(**launch_args)
         async def refresh(url, f):
             ctx = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            # Seed the saved cookies first: a guest-only jar would overwrite the signed-in session in the file.
+            seeded = 0
+            for ck in _saved_cookies(f):
+                try:
+                    await ctx.add_cookies([ck])
+                    seeded += 1
+                except Exception:
+                    pass  # one bad line must not drop the rest
+            logger.info(f"Seeded {seeded} saved cookies from {f}")
             page = await ctx.new_page()
             try:
                 logger.info(f"Refreshing cookies for {url}...")
