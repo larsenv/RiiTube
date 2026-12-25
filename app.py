@@ -826,6 +826,28 @@ def _open_upstream(vid, got, first, last, session=None):
         return None  # the source ignored the range: do not send wrong bytes
     return up
 
+def _relay(vid, got, up, first, last):
+    """Yield bytes first-last from `up`; if the source drops mid-body, ask for the rest and carry on."""
+    pos = first
+    try:
+        for attempt in range(4):
+            try:
+                for chunk in up.iter_content(65536):
+                    pos += len(chunk)
+                    yield chunk
+                return
+            except requests.RequestException as e:
+                logger.warning(f"direct {vid}: source dropped at byte {pos}: {_redact_proxy(e)}")
+                up.close()
+                if pos > last or attempt == 3:
+                    return
+                up = _open_upstream(vid, got, pos, last, session=requests)
+                if up is None:
+                    return
+    finally:
+        if up is not None:
+            up.close()
+
 def _serve_prefixed(vid, got, pre, first, last, status, out):
     """Send the cached first bytes at once and ask googlevideo for the rest meanwhile, so its
     ~1 s tunnel set-up through the proxy overlaps with sending the cached part."""
@@ -860,8 +882,7 @@ def _serve_prefixed(vid, got, pre, first, last, status, out):
             if up is None:
                 logger.warning(f"direct {vid}: source not available after the cached part")
                 return
-            for chunk in up.iter_content(65536):
-                yield chunk
+            yield from _relay(vid, got, up, len(pre), last)
         finally:
             with lock:
                 state["closed"] = True
@@ -897,11 +918,7 @@ def serve_direct(vid):
         return None
     logger.info(f"direct {vid}: bytes {first}-{last} of {size}")
     def body():
-        try:
-            for chunk in up.iter_content(65536):
-                yield chunk
-        finally:
-            up.close()
+        yield from _relay(vid, got, up, first, last)
     return Response(stream_with_context(body()), status=status, headers=out)
 
 # --- Pre-warm: resolve the top search results in the background so a click is a cache hit ---
