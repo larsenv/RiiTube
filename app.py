@@ -826,24 +826,47 @@ def _open_upstream(vid, got, first, last, session=None):
         return None  # the source ignored the range: do not send wrong bytes
     return up
 
+RESUME_TRIES = 5                    # reconnects in a row before a dropped video is given up
+RESUME_PROGRESS_BYTES = 1024 * 1024  # a connection that gave this much starts the count again
+
 def _relay(vid, got, up, first, last):
-    """Yield bytes first-last from `up`; if the source drops mid-body, ask for the rest and carry on."""
-    pos = first
+    """Yield bytes first-last from `up` (None: it could not be opened); if the source drops mid-body,
+    ask for the rest and carry on, until RESUME_TRIES reconnects in a row bring next to nothing."""
+    pos, size, tries = first, got[2], 0
+    error = requests.ConnectionError("source not available")
     try:
-        for attempt in range(4):
-            try:
-                for chunk in up.iter_content(65536):
-                    pos += len(chunk)
-                    yield chunk
-                return
-            except requests.RequestException as e:
-                logger.warning(f"direct {vid}: source dropped at byte {pos}: {_redact_proxy(e)}")
+        while True:
+            start = pos
+            if up is not None:
+                try:
+                    for chunk in up.iter_content(65536):
+                        pos += len(chunk)
+                        yield chunk
+                    error = requests.ConnectionError("source ended early")
+                except requests.RequestException as e:
+                    error = e
                 up.close()
-                if pos > last or attempt == 3:
+                up = None
+                if pos > last:
                     return
+                logger.warning(f"direct {vid}: source dropped at byte {pos}: {_redact_proxy(error)}")
+            if pos - start >= RESUME_PROGRESS_BYTES:
+                tries = 0
+            # Use the address if it was renewed since. None, or another size (another file): no use asking.
+            hit, kept = _direct_fresh(vid)
+            if tries >= RESUME_TRIES or (hit and (not kept or kept[2] != size)):
+                logger.warning(f"direct {vid}: gave up at byte {pos} of {last} after {tries} reconnects")
+                got = kept = chunk = None  # Sentry sends local variables: keep the proxy's password out
+                sentry_sdk.capture_exception(error)
+                return
+            got = kept or got
+            if tries:
+                time.sleep(min(4, 0.25 * 2 ** tries))
+            tries += 1
+            try:
                 up = _open_upstream(vid, got, pos, last, session=requests)
-                if up is None:
-                    return
+            except Exception as e:
+                logger.warning(f"direct {vid}: could not reconnect: {_err(e)}")
     finally:
         if up is not None:
             up.close()
@@ -880,8 +903,7 @@ def _serve_prefixed(vid, got, pre, first, last, status, out):
             with lock:
                 up = state["up"]
             if up is None:
-                logger.warning(f"direct {vid}: source not available after the cached part")
-                return
+                logger.warning(f"direct {vid}: source not available after the cached part, trying again")
             yield from _relay(vid, got, up, len(pre), last)
         finally:
             with lock:
